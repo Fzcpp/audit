@@ -1,22 +1,19 @@
 /**
  * Document image loader, SVG decode adapter and resource-map helpers for air-web-boot.
  *
- * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes, fetchTimeoutMs, decodeTimeoutMs, imageElementTimeoutMs })` returns the
+ * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes, fetchTimeoutMs, decodeTimeoutMs, imageElementTimeoutUnused })` returns the
  * loader attached through `doc.setImageLoader(loader)` (M559 vnode contract):
  *   - `load(src, img)` resolves relative `src` values against the live document base URL,
  *     reads `data:` URLs inline (pure JS base64 / percent decoding, no host globals), otherwise
- *     fetches the resolved URL as bytes through the injected `env.fetch` (falling back to an
- *     injected `fetchBytes`) and decodes through `platform.decodeImage` (BrowserHost), then.
- *     A malformed `data:` URL (invalid base64 / missing comma) fails closed before the fetch
- *     leg - the raw `data:` string is never fetched as a remote URL (M780 gap 4),
- *     `env.decodeImage`, then `env.createImageBitmap`. When no fetch source exists the resolved
- *     URL itself is handed to the decoder (a host decoder may fetch it).
+ *     fetches the resolved URL as bytes through the injected `env.fetch` (when present,
+ *     otherwise `fetchBytes`) and decodes once through `platform.decodeImage` when provided,
+ *     else `env.decodeImage`, else `env.createImageBitmap`. A malformed `data:` URL fails
+ *     closed before fetch. When no fetch source exists the resolved URL itself is handed to
+ *     the single selected decoder.
  *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
- *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and the
- *     broken image settles `complete === true` with `naturalWidth` 0 (WHATWG HTML img semantics:
- *     `complete` is false only while loading or with no src). When every injected decoder leg rejects (the headless-Chrome
- *     Blob `createImageBitmap` failure M711 diagnosed for SVG), data-URL and URL-direct loads
- *     retry through an off-DOM `<img>` element (M780) before failing closed. `getStats()`
+ *     reject with typed `AirWebBootError` (`code`, `details.url`, `cause`) on fetch/decode
+ *     failure. No secondary decoder leg, no `<img>` retry and no URL fallback run after a
+ *     failure (ADR-037). `getStats()`
  *     exposes call counters plus the in-flight `pending` count used by boot frame gating and
  *     the most recent failure (`lastError` string and `lastFailure { src, url, message }`,
  *     each bounded so long data URLs cannot bloat diagnostics); `getPendingEntries()` lists
@@ -37,7 +34,7 @@
  * retries) and an empty `src` clears the image without events. An explicit loader option wins;
  * otherwise a `createDocumentImageLoader` is built from the remaining options.
  *
- * `createSvgImageDecoder({ env, platform, decodeTimeoutMs, imageElementTimeoutMs })` returns the `decodeImage(dataUrl, request)`
+ * `createSvgImageDecoder({ env, platform, decodeTimeoutMs, imageElementTimeoutUnused })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
  * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
  * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
@@ -49,7 +46,7 @@
  * could not be decoded.`, while the same markup decodes through `<img>`; without the retry
  * every inline SVG on such a host fails closed as DECODE_FAILED). Non-data URL strings load
  * through the same element leg and non-string byte input is re-encoded to a data URL for it
- * (M780). An optional `options.imageElementTimeoutMs` bounds the element wait: a load that
+ * (M780). An optional `options.imageElementTimeoutUnused` bounds the element wait: a load that
  * never settles fails with `image element load timed out` instead of holding the boot
  * media gate open until its fail-open budget expires. `getStats()` additionally carries the
  * bounded most-recent failure (`lastError` / `lastFailure { message }`) so decode causes are
@@ -79,6 +76,14 @@
 
 import { resolveUrl } from '../air-webhost/url.mjs';
 import { createImageElementLike } from '../air-assembly/image-resources.mjs';
+import { AirWebBootError } from './errors.mjs';
+
+function makeImageError(code, message, url, cause) {
+  const details = {};
+  if (url !== undefined && url !== null) details.url = url;
+  if (cause !== undefined) details.cause = cause;
+  return new AirWebBootError(code, message, details);
+}
 
 // ES2018-safe host global lookup: WeChat exposes GameGlobal and lacks the
 // ES2019+ global-object builtin; browser hosts expose window/self and Node
@@ -129,12 +134,7 @@ function positiveTimeoutMs(value) {
 // headless Chrome has been observed at ~10s, so the default must clear cold
 // warm-up while still bounding a wedged leg); `null` disables the bound
 // (historical unbounded behaviour for embedders that set their own budgets).
-// On expiry the leg fails closed with a `timed out` Error so the load settles
-// as a counted failure (or falls through to the next leg); the abandoned
-// underlying promise keeps running but its late settle is ignored (same
-// contract as the SVG `<img>` timeout below and boot's M786 decode race).
-// host-global timers stay inside try/catch like `loadImageElement`: a host
-// without timers simply gets no bound rather than a throw.
+// On expiry the leg fails closed with a typed timeout error; there is no next leg.
 export const IMAGE_LEG_TIMEOUT_DEFAULT_MS = 15000;
 
 function legTimeoutMs(value, fallbackMs) {
@@ -142,8 +142,11 @@ function legTimeoutMs(value, fallbackMs) {
   if (value === null) return null;
   return positiveTimeoutMs(value);
 }
-function raceLegTimeout(promise, timeoutMs, label) {
+function raceLegTimeout(promise, timeoutMs, label, code, url) {
   if (timeoutMs === null) return promise;
+  if (!HOST_GLOBAL || typeof HOST_GLOBAL.setTimeout !== 'function') {
+    throw makeImageError(code, `${label} timer unavailable`, url);
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -151,19 +154,19 @@ function raceLegTimeout(promise, timeoutMs, label) {
       if (settled) return;
       settled = true;
       if (timer !== null) {
-        try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
+        HOST_GLOBAL.clearTimeout(timer);
         timer = null;
       }
       fn(value);
     };
-    try {
-      timer = HOST_GLOBAL.setTimeout(
-        () => settle(reject, new Error(`${label} timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      );
-    } catch {
-      timer = null;
-    }
+    timer = HOST_GLOBAL.setTimeout(
+      () => {
+        const timeoutCause = new Error(`${label} timed out after ${timeoutMs}ms`);
+        timeoutCause.code = 'IMAGE_TIMEOUT';
+        settle(reject, makeImageError(code, `${label} timed out after ${timeoutMs}ms`, url, timeoutCause));
+      },
+      timeoutMs,
+    );
     Promise.resolve(promise).then(
       (value) => settle(resolve, value),
       (err) => settle(reject, err),
@@ -190,12 +193,11 @@ export function resolveDocumentImageUrl(src, baseUrl) {
   if (trimmed === '') return '';
   if (SCHEME_RE.test(trimmed)) return trimmed;
   if (typeof baseUrl === 'string' && baseUrl.trim() !== '') {
-    try {
-      const resolved = resolveUrl(trimmed, baseUrl.trim());
-      if (typeof resolved === 'string' && resolved.length > 0) return resolved;
-    } catch (err) {
-      // Fall back to the trimmed source when resolution fails.
+    const resolved = resolveUrl(trimmed, baseUrl.trim());
+    if (typeof resolved !== 'string' || resolved.length === 0) {
+      throw makeImageError('AIR_WEB_BOOT_IMAGE_URL_INVALID', `cannot resolve image src ${trimmed} against ${baseUrl}`, trimmed);
     }
+    return resolved;
   }
   return trimmed;
 }
@@ -339,11 +341,7 @@ function bytesOf(value) {
 
 function blobInputFor(env, bytes, mime) {
   if (env && typeof env.Blob === 'function') {
-    try {
-      return new env.Blob([bytes], { type: mime || 'application/octet-stream' });
-    } catch (err) {
-      return bytes;
-    }
+    return new env.Blob([bytes], { type: mime || 'application/octet-stream' });
   }
   return bytes;
 }
@@ -413,7 +411,6 @@ export function createDocumentImageLoader(options = {}) {
     lastError: null,
     lastFailure: null,
   };
-  const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
   const fetchTimeoutMs = legTimeoutMs(opts.fetchTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
   const decodeTimeoutMs = legTimeoutMs(opts.decodeTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
   let pending = 0;
@@ -423,116 +420,43 @@ export function createDocumentImageLoader(options = {}) {
 
   function pendingNowMs() {
     if (!nowFn) return 0;
-    try {
-      const value = nowFn();
-      return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-    } catch {
-      return 0;
-    }
+    const value = nowFn();
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
   }
 
   function currentBaseUrl() {
     if (getBaseUrl) {
-      try {
-        const value = getBaseUrl();
-        if (typeof value === 'string' && value.length > 0) return value;
-      } catch (err) {
-        // Fall through to the fixed base URL.
-      }
+      const value = getBaseUrl();
+      if (typeof value === 'string' && value.length > 0) return value;
     }
     return fixedBaseUrl;
   }
 
+  const canonicalDecoder = platform && typeof platform.decodeImage === 'function'
+    ? (input) => platform.decodeImage(input)
+    : (env && typeof env.decodeImage === 'function'
+      ? (input) => env.decodeImage(input)
+      : (env && typeof env.createImageBitmap === 'function'
+        ? (input, meta) => env.createImageBitmap(bytesOf(input) ? blobInputFor(env, bytesOf(input), meta && meta.mime) : input)
+        : null));
+
   async function decodeAsync(input, meta) {
     stats.decodeCalls += 1;
-    const failures = [];
-    const attempts = [];
-    if (platform && typeof platform.decodeImage === 'function') {
-      attempts.push(() => platform.decodeImage(input));
+    const url = meta && meta.url ? meta.url : (meta && meta.src ? meta.src : '');
+    if (!canonicalDecoder) {
+      throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `no image decoder available for ${url}`, url);
     }
-    if (env && typeof env.decodeImage === 'function') {
-      attempts.push(() => env.decodeImage(input));
+    let decoded;
+    try {
+      decoded = await raceLegTimeout(canonicalDecoder(input, meta), decodeTimeoutMs, 'document image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', url);
+    } catch (err) {
+      if (err instanceof AirWebBootError) throw err;
+      throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}`, url, err);
     }
-    if (env && typeof env.createImageBitmap === 'function') {
-      const bytes = bytesOf(input);
-      attempts.push(() => env.createImageBitmap(bytes ? blobInputFor(env, bytes, meta.mime) : input));
-    }
-    for (let i = 0; i < attempts.length; i += 1) {
-      try {
-        const decoded = await raceLegTimeout(attempts[i](), decodeTimeoutMs, 'document image decode');
-        const normalized = normalizeDecodedImage(decoded, meta);
-        if (normalized) return normalized;
-        failures.push('decoder returned an invalid image result');
-      } catch (err) {
-        failures.push(boundedErrorText(err));
-      }
-    }
-    // M780: hosts that reject every Blob-sourced bitmap (M711 headless Chrome)
-    // must not fail closed here when the same bytes decode through an <img>
-    // element. Only self-contained sources qualify: inline data URLs and
-    // URL-direct loads (no fetch leg ran). M891: fetched bytes whose decoder
-    // legs timed out (never settled) also qualify — the fetched bytes are
-    // re-encoded to a data URL for the element leg instead of holding the
-    // media gate pending forever; a fetched leg that rejected for a real
-    // decode error still stops at the byte decoders (re-encoding is wasteful
-    // and lossy, M780). Fetched loads carry no parsed mime, so the re-encode
-    // type is sniffed from the payload magic instead of assuming octet-stream.
-    // A fetched retry must load the fetched bytes, never the URL again (the
-    // URL-direct leg would just re-fetch into the same wedged decoder path),
-    // so it goes through imageElementSrcFor with a null URL.
-    const timedOut = failures.some((f) => typeof f === 'string' && f.includes('timed out'));
-    const elementSrc = meta && timedOut && meta.kind === 'fetched'
-      ? imageElementSrcFor(null, bytesOf(input), meta.mime || sniffImageMime(bytesOf(input)))
-      : (meta && meta.kind !== 'fetched'
-        ? imageElementSrcFor(typeof meta.url === 'string' ? meta.url : null, bytesOf(input), meta.mime)
-        : null);
-    const ImageCtor = elementSrc ? svgImageConstructorOf(env) : null;
-    if (ImageCtor) {
-      try {
-        const img = await loadImageElement(ImageCtor, elementSrc, imageElementTimeoutMs);
-        let decoded = null;
-        let decodeError = null;
-        if (env && typeof env.createImageBitmap === 'function') {
-          try {
-            decoded = await raceLegTimeout(
-              env.createImageBitmap(img),
-              decodeTimeoutMs,
-              'document image decode',
-            );
-          } catch (err) {
-            decodeError = err;
-          }
-        } else {
-          decoded = {
-            image: img,
-            width: safeImageDimension(img, 'naturalWidth'),
-            height: safeImageDimension(img, 'naturalHeight'),
-          };
-        }
-        let normalized = null;
-        try {
-          normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
-        } catch (err) {
-          if (decodeError === null) decodeError = err;
-        }
-        if (!normalized) {
-          const natW = safeImageDimension(img, 'naturalWidth');
-          const natH = safeImageDimension(img, 'naturalHeight');
-          if (natW !== null && natH !== null) {
-            normalized = { image: img, width: Math.trunc(natW), height: Math.trunc(natH) };
-          }
-        }
-        if (normalized) {
-          stats.imageElement += 1;
-          return normalized;
-        }
-        failures.push(decodeError ? boundedErrorText(decodeError) : 'image element decoded without usable dimensions');
-      } catch (err) {
-        failures.push(boundedErrorText(err));
-      }
-    }
-    const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
-    throw new Error(`document image decode failed${meta && meta.src ? ` for ${meta.src}` : ''}${suffix}`);
+    const normalized = normalizeDecodedImage(decoded, meta);
+    if (normalized) return normalized;
+    const invalidCause = new Error('decoder returned an invalid image result');
+    throw makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `document image decode failed for ${url}: invalid image result`, url, invalidCause);
   }
 
   function load(src, img) {
@@ -562,28 +486,22 @@ export function createDocumentImageLoader(options = {}) {
         : fetchBytesFn;
       if (fetchFn) {
         stats.fetchCalls += 1;
-        let res;
-        try {
-          res = await raceLegTimeout(fetchFn(resolvedUrl), fetchTimeoutMs, 'document image fetch');
-        } catch (err) {
-          // M891: a fetch that never settled is a timeout failure, not a fetch
-          // rejection — keep it attributable in stats and in the message.
-          if (/timed out/.test(errorText(err))) stats.fetchTimeouts += 1;
-          throw new Error(`image fetch failed for ${resolvedUrl}: ${errorText(err)}`);
-        }
-        let bytes;
-        try {
-          bytes = await raceLegTimeout(
-            readResponseBytes(res, resolvedUrl),
-            fetchTimeoutMs,
-            'document image fetch',
-          );
-        } catch (err) {
-          if (/timed out/.test(errorText(err))) stats.fetchTimeouts += 1;
-          throw new Error(`image fetch failed for ${resolvedUrl}: ${errorText(err)}`);
-        }
+        const res = await raceLegTimeout(fetchFn(resolvedUrl), fetchTimeoutMs, 'document image fetch', 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED', resolvedUrl).catch((err) => {
+          if (err && err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && err.cause && err.cause.code === 'IMAGE_TIMEOUT') stats.fetchTimeouts += 1;
+          throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch failed for ${resolvedUrl}`, resolvedUrl, err);
+        });
+        const bytes = await raceLegTimeout(
+          readResponseBytes(res, resolvedUrl),
+          fetchTimeoutMs,
+          'document image fetch',
+          'AIR_WEB_BOOT_IMAGE_FETCH_FAILED',
+          resolvedUrl,
+        ).catch((err) => {
+          if (err && err.code === 'AIR_WEB_BOOT_IMAGE_FETCH_FAILED' && err.cause && err.cause.code === 'IMAGE_TIMEOUT') stats.fetchTimeouts += 1;
+          throw err instanceof AirWebBootError ? err : makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch failed for ${resolvedUrl}`, resolvedUrl, err);
+        });
         if (!bytes || bytes.byteLength === 0) {
-          throw new Error(`image fetch returned empty bytes for ${resolvedUrl}`);
+          throw makeImageError('AIR_WEB_BOOT_IMAGE_FETCH_FAILED', `image fetch returned empty bytes for ${resolvedUrl}`, resolvedUrl);
         }
         return decodeAsync(bytes, { src: rawSrc, url: resolvedUrl, kind: 'fetched' });
       }
@@ -628,12 +546,7 @@ export function createDocumentImageLoader(options = {}) {
       return { disposed: true, alreadyDisposed: false };
     },
     createImageElement(elementOptions) {
-      let base = {};
-      try {
-        base = isObjectLike(elementOptions) ? { ...elementOptions } : {};
-      } catch {
-        base = {};
-      }
+      const base = isObjectLike(elementOptions) ? { ...elementOptions } : {};
       if (elementLoaderOf(base) === null) base.loader = docLoader;
       return createDocumentImageElement(base);
     },
@@ -646,17 +559,12 @@ function elementLoaderOf(options) {
   if (!isObjectLike(options)) return null;
   const keys = ['loader', 'loadImage', 'decodeImage'];
   for (let i = 0; i < keys.length; i += 1) {
-    let candidate;
-    try { candidate = options[keys[i]]; } catch { candidate = null; }
+    const candidate = options[keys[i]];
     if (typeof candidate === 'function') return candidate;
     if (!isObjectLike(candidate)) continue;
-    let fn = null;
-    try { fn = candidate.load; } catch { fn = null; }
-    if (typeof fn === 'function') return (src, el) => candidate.load(src, el);
-    try { fn = candidate.loadImage; } catch { fn = null; }
-    if (typeof fn === 'function') return (src, el) => candidate.loadImage(src, el);
-    try { fn = candidate.decodeImage; } catch { fn = null; }
-    if (typeof fn === 'function') return (src, el) => candidate.decodeImage(src, el);
+    if (typeof candidate.load === 'function') return (src, el) => candidate.load(src, el);
+    if (typeof candidate.loadImage === 'function') return (src, el) => candidate.loadImage(src, el);
+    if (typeof candidate.decodeImage === 'function') return (src, el) => candidate.decodeImage(src, el);
   }
   return null;
 }
@@ -670,183 +578,15 @@ function elementLoaderOf(options) {
  */
 export function createDocumentImageElement(options = {}) {
   const opts = isObjectLike(options) ? options : {};
-  let loader = elementLoaderOf(opts);
-  if (!loader) {
-    try {
-      loader = createDocumentImageLoader(opts);
-    } catch {
-      loader = null;
-    }
-  }
-  let elementOptions = {};
-  try {
-    elementOptions = { ...opts };
-  } catch {
-    elementOptions = {};
-  }
+  const loader = elementLoaderOf(opts) || createDocumentImageLoader(opts);
+  const elementOptions = { ...opts };
   elementOptions.loader = loader;
   return createImageElementLike(elementOptions);
-}
-
-function svgImageConstructorOf(env) {
-  if (!env) return null;
-  let ctor = null;
-  try { ctor = env.Image; } catch { ctor = null; }
-  if (typeof ctor !== 'function') {
-    try {
-      const win = env.window;
-      ctor = win && typeof win.Image === 'function' ? win.Image : null;
-    } catch { ctor = null; }
-  }
-  if (typeof ctor !== 'function') {
-    try {
-      const view = env.realDocument && env.realDocument.defaultView;
-      ctor = view && typeof view.Image === 'function' ? view.Image : null;
-    } catch { ctor = null; }
-  }
-  return typeof ctor === 'function' ? ctor : null;
 }
 
 function positiveRequestDimension(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-function safeRequestDimension(request, key) {
-  try {
-    return positiveRequestDimension(request && request[key]);
-  } catch {
-    return null;
-  }
-}
-
-function safeImageDimension(image, key) {
-  try {
-    return positiveDimension(image && image[key]);
-  } catch {
-    return null;
-  }
-}
-
-function loadImageElement(ImageCtor, src, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let img;
-    try {
-      img = new ImageCtor();
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    let settled = false;
-    let timer = null;
-    const done = (err) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) {
-        try { HOST_GLOBAL.clearTimeout(timer); } catch { /* ignore */ }
-        timer = null;
-      }
-      if (err) reject(err);
-      else resolve(img);
-    };
-    try {
-      img.onload = () => done(null);
-      img.onerror = () => done(new Error('image element failed to load'));
-    } catch (err) {
-      done(err);
-      return;
-    }
-    if (timeoutMs !== null) {
-      try {
-        timer = HOST_GLOBAL.setTimeout(() => done(new Error('image element load timed out')), timeoutMs);
-      } catch {
-        timer = null;
-      }
-    }
-    try {
-      img.src = src;
-    } catch (err) {
-      done(err);
-      return;
-    }
-    // A cached image may already be complete before the handlers run; settle from
-    // `complete` (proven by positive natural size) instead of waiting for a load
-    // event that already fired.
-    try {
-      if (img.complete === true && positiveDimension(img.naturalWidth) !== null) {
-        done(null);
-      }
-    } catch { /* keep waiting for the load/error handlers */ }
-  });
-}
-
-// M891: payload-magic mime sniff for fetched bytes with no parsed mime (the
-// fetched leg previously discarded the response content-type). PNG/JPEG/GIF/
-// WebP signatures plus an SVG-markup probe; anything else stays octet-stream
-// (the element leg then still tries, but a browser will refuse it — fail
-// closed with the element-leg cause instead of hanging). Power-of-byte checks
-// only; no host globals.
-function sniffImageMime(bytes) {
-  if (!bytes || bytes.byteLength < 4) return null;
-  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
-  if (bytes.byteLength >= 12
-    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
-    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
-  const head = bytes.byteLength > 512 ? bytes.subarray(0, 512) : bytes;
-  let text = '';
-  for (let i = 0; i < head.length; i += 1) {
-    if (head[i] >= 0x80) { text = ''; break; }
-    text += String.fromCharCode(head[i]);
-  }
-  if (text && /<\?xml|<\s*svg[\s>]/i.test(text)) return 'image/svg+xml';
-  return null;
-}
-
-// Resolve the off-DOM image element for a source the byte decoders already rejected
-// (M780): data URLs and URL-direct sources load as-is; raw bytes of a known mime are
-// re-encoded to a data URL (SVG markup is UTF-8 text; raster payloads go base64).
-function imageElementSrcFor(dataUrl, inputBytes, mime) {
-  if (typeof dataUrl === 'string' && dataUrl.length > 0) {
-    return SCHEME_RE.test(dataUrl) ? dataUrl : null;
-  }
-  if (inputBytes && inputBytes.byteLength > 0) {
-    const type = typeof mime === 'string' && mime ? mime : 'application/octet-stream';
-    if (type === 'image/svg+xml' || type.endsWith('+xml')) {
-      // ASCII markup takes the readable charset path; bytes >= 0x80 would
-      // need real UTF-8 decoding, so fall through to base64 instead.
-      let ascii = true;
-      for (let i = 0; i < inputBytes.length; i += 1) {
-        if (inputBytes[i] >= 0x80) { ascii = false; break; }
-      }
-      if (ascii) {
-        let markup = '';
-        for (let i = 0; i < inputBytes.length; i += 1) {
-          markup += String.fromCodePoint(inputBytes[i]);
-        }
-        return `data:${type};charset=utf-8,${encodeURIComponent(markup)}`;
-      }
-    }
-    return `data:${type};base64,${encodeBase64Bytes(inputBytes)}`;
-  }
-  return null;
-}
-
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-function encodeBase64Bytes(bytes) {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-    out += BASE64_ALPHABET[a >> 2];
-    out += BASE64_ALPHABET[((a & 3) << 4) | (b >> 4)];
-    out += i + 1 < bytes.length ? BASE64_ALPHABET[((b & 15) << 2) | (c >> 6)] : '=';
-    out += i + 2 < bytes.length ? BASE64_ALPHABET[c & 63] : '=';
-  }
-  return out;
 }
 
 /**
@@ -857,19 +597,20 @@ export function createSvgImageDecoder(options = {}) {
   const env = isObjectLike(opts.env) ? opts.env : null;
   const platform = isObjectLike(opts.platform) ? opts.platform : null;
   const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0, lastError: null, lastFailure: null };
-  const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
   const decodeTimeoutMs = legTimeoutMs(opts.decodeTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
+  const canonicalKind = platform && typeof platform.decodeImage === 'function'
+    ? 'platform'
+    : (env && typeof env.createImageBitmap === 'function'
+      ? 'createImageBitmap'
+      : (env && typeof env.decodeImage === 'function' ? 'env' : null));
 
   async function decodeSvgImage(dataUrl, request) {
     stats.calls += 1;
-    // M780 gap (4): a malformed data: string (invalid base64 / missing comma)
-    // fails closed with a clear cause instead of reaching decoders or the
-    // <img> leg as if it were a loadable URL.
     if (typeof dataUrl === 'string') {
       const malformed = malformedDataUrlError(dataUrl);
       if (malformed) {
         stats.failed += 1;
-        const failure = new Error(`svg image decode failed: ${malformed.message}`);
+        const failure = makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `svg image decode failed: ${malformed.message}`, dataUrl, malformed);
         const message = boundedErrorText(failure);
         stats.lastError = message;
         stats.lastFailure = { message };
@@ -878,126 +619,37 @@ export function createSvgImageDecoder(options = {}) {
     }
     const data = typeof dataUrl === 'string' ? decodeDataUrl(dataUrl) : null;
     const meta = isObjectLike(request) ? request : {};
-    // M780: byte input (Uint8Array / ArrayBuffer view) carries no parsed mime;
-    // keep its bytes for the decoder legs and the <img> re-encode below, and
-    // honor a caller-declared `request.mime` for the re-encode type.
-    const rawBytes = data ? data.bytes : bytesOf(dataUrl);
-    const inputBytes = rawBytes;
+    const inputBytes = data ? data.bytes : bytesOf(dataUrl);
     const mime = data ? data.mime : (typeof meta.mime === 'string' && meta.mime ? meta.mime : 'image/svg+xml');
-    const failures = [];
-
-    if (env && typeof env.createImageBitmap === 'function') {
+    const label = typeof dataUrl === 'string' && !data ? dataUrl : (mime || 'svg');
+    if (canonicalKind) {
+      let decoded;
       try {
-        const input = inputBytes ? blobInputFor(env, inputBytes, mime) : dataUrl;
-        const decoded = await raceLegTimeout(
-          env.createImageBitmap(input),
-          decodeTimeoutMs,
-          'svg image decode',
-        );
-        const normalized = normalizeDecodedImage(decoded, meta);
-        if (normalized) {
-          stats.createImageBitmap += 1;
-          return normalized;
-        }
-        failures.push('createImageBitmap returned an invalid image');
+        const promise = canonicalKind === 'platform'
+          ? platform.decodeImage(inputBytes !== null ? inputBytes : dataUrl)
+          : canonicalKind === 'createImageBitmap'
+            ? env.createImageBitmap(inputBytes ? blobInputFor(env, inputBytes, mime) : dataUrl)
+            : env.decodeImage(inputBytes !== null ? inputBytes : dataUrl);
+        decoded = await raceLegTimeout(promise, decodeTimeoutMs, 'svg image decode', 'AIR_WEB_BOOT_IMAGE_DECODE_FAILED', label);
       } catch (err) {
-        failures.push(boundedErrorText(err));
+        stats.failed += 1;
+        const failure = err instanceof AirWebBootError
+          ? err
+          : makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `svg image decode failed: ${boundedErrorText(err)}`, label, err);
+        const message = boundedErrorText(failure);
+        stats.lastError = message;
+        stats.lastFailure = { message };
+        throw failure;
       }
-    }
-    if (platform && typeof platform.decodeImage === 'function') {
-      try {
-        const decoded = await raceLegTimeout(
-          platform.decodeImage(inputBytes !== null ? inputBytes : dataUrl),
-          decodeTimeoutMs,
-          'svg image decode',
-        );
-        const normalized = normalizeDecodedImage(decoded, meta);
-        if (normalized) {
-          stats.platform += 1;
-          return normalized;
-        }
-        failures.push('platform.decodeImage returned an invalid image');
-      } catch (err) {
-        failures.push(boundedErrorText(err));
-      }
-    }
-    if (env && typeof env.decodeImage === 'function') {
-      try {
-        const decoded = await raceLegTimeout(
-          env.decodeImage(inputBytes !== null ? inputBytes : dataUrl),
-          decodeTimeoutMs,
-          'svg image decode',
-        );
-        const normalized = normalizeDecodedImage(decoded, meta);
-        if (normalized) {
-          stats.env += 1;
-          return normalized;
-        }
-        failures.push('env.decodeImage returned an invalid image');
-      } catch (err) {
-        failures.push(boundedErrorText(err));
-      }
-    }
-    // M711: last-resort <img> element decode. Some hosts (observed: Chrome 159
-    // headless on this machine) reject every Blob passed to createImageBitmap
-    // with InvalidStateError ("The source image could not be decoded.") for
-    // SVG and PNG alike, while the identical bytes decode through an <img>
-    // element. The element is never attached to a document; on success the
-    // bitmap is rasterized through createImageBitmap when available so the
-    // texture pipeline still receives an ImageBitmap handle. M780: the leg
-    // now also covers non-data URL strings and byte input (re-encoded to a
-    // data URL), and an optional timeout bounds a load that never settles.
-    const elementSrc = imageElementSrcFor(
-      typeof dataUrl === 'string' ? dataUrl : null,
-      inputBytes,
-      mime,
-    );
-    const ImageCtor = elementSrc ? svgImageConstructorOf(env) : null;
-    if (ImageCtor) {
-      try {
-        const img = await loadImageElement(ImageCtor, elementSrc, imageElementTimeoutMs);
-        const reqW = safeRequestDimension(meta, 'width');
-        const reqH = safeRequestDimension(meta, 'height');
-        let decoded = null;
-        let decodeError = null;
-        if (env && typeof env.createImageBitmap === 'function') {
-          try {
-            decoded = await raceLegTimeout(
-              env.createImageBitmap(img),
-              decodeTimeoutMs,
-              'svg image decode',
-            );
-          } catch (err) {
-            decodeError = err;
-          }
-        }
-        let normalized = null;
-        try {
-          normalized = decoded ? normalizeDecodedImage(decoded, meta) : null;
-        } catch (err) {
-          if (decodeError === null) decodeError = err;
-        }
-        if (!normalized) {
-          const natW = safeImageDimension(img, 'naturalWidth');
-          const natH = safeImageDimension(img, 'naturalHeight');
-          if (natW !== null && natH !== null) {
-            normalized = { image: img, width: Math.trunc(natW), height: Math.trunc(natH) };
-          } else if (reqW !== null && reqH !== null) {
-            normalized = { image: img, width: Math.trunc(reqW), height: Math.trunc(reqH) };
-          }
-        }
-        if (normalized) {
-          stats.imageElement += 1;
-          return normalized;
-        }
-        failures.push(decodeError ? boundedErrorText(decodeError) : 'image element decoded without usable dimensions');
-      } catch (err) {
-        failures.push(boundedErrorText(err));
+      const normalized = normalizeDecodedImage(decoded, meta);
+      if (normalized) {
+        stats[canonicalKind] += 1;
+        return normalized;
       }
     }
     stats.failed += 1;
-    const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
-    const failure = new Error(`svg image decode failed${suffix}`);
+    const cause = new Error(canonicalKind ? `${canonicalKind} returned an invalid image` : 'no decoder available');
+    const failure = makeImageError('AIR_WEB_BOOT_IMAGE_DECODE_FAILED', `svg image decode failed: ${cause.message}`, label, cause);
     const message = boundedErrorText(failure);
     stats.lastError = message;
     stats.lastFailure = { message };
@@ -1054,36 +706,26 @@ export function createSvgResolverBridge(options = {}) {
   const getResolveOptions = typeof opts.getResolveOptions === 'function' ? opts.getResolveOptions : () => undefined;
 
   function currentResolver() {
-    let resolver = null;
-    try { resolver = getResolver(); } catch { resolver = null; }
+    const resolver = getResolver();
     if (!resolver || (typeof resolver !== 'object' && typeof resolver !== 'function')) return null;
     return typeof resolver.resolveNode === 'function' ? resolver : null;
   }
 
   function resolveOptions() {
-    let value;
-    try { value = getResolveOptions(); } catch { value = undefined; }
+    const value = getResolveOptions();
     return isObjectLike(value) ? value : undefined;
   }
 
   function cachedEntry(resolver, node) {
     const cache = resolver ? resolver._cache : null;
     if (!cache || typeof cache.get !== 'function') return undefined;
-    try {
-      const entry = cache.get(node);
-      return entry === null || entry === undefined ? undefined : entry;
-    } catch {
-      return undefined;
-    }
+    const entry = cache.get(node);
+    return entry === null || entry === undefined ? undefined : entry;
   }
 
   function resolveRecord(node, resolver, options) {
-    try {
-      const record = resolver.resolveNode(node, options);
-      return record === null || record === undefined ? null : record;
-    } catch {
-      return null;
-    }
+    const record = resolver.resolveNode(node, options);
+    return record === null || record === undefined ? null : record;
   }
 
   function resolveEntry(node) {
@@ -1115,8 +757,7 @@ export function createSvgResolverBridge(options = {}) {
   const filteredRulesCache = new WeakMap();
 
   function relevantRules(resolver) {
-    let rules;
-    try { rules = resolver._rules; } catch { rules = null; }
+    const rules = resolver._rules;
     if (!Array.isArray(rules) || rules.length === 0) return [];
     const cached = filteredRulesCache.get(rules);
     if (cached && cached.length === rules.length) return cached.rules;
@@ -1186,28 +827,29 @@ function isMapTarget(target) {
 
 /**
  * Read the entry stored under `key` in a Map or plain-object resource target.
- * Throws from hostile Map subclasses / Proxy traps are swallowed (fail closed
- * to `undefined`) so media sync never crashes a frame (M680 G1).
+ * Hostile Map subclasses / Proxy traps throw typed `AIR_WEB_BOOT_RESOURCE_TARGET_FAILED` (ADR-037).
  */
 export function resourceTargetGet(target, key) {
   if (target === null || target === undefined) return undefined;
+  if (typeof target !== 'object' && typeof target !== 'function') return undefined;
   try {
     if (isMapTarget(target)) return target.get(key);
     if (typeof target === 'object') return target[key];
-  } catch {
-    return undefined;
+  } catch (err) {
+    throw makeImageError('AIR_WEB_BOOT_RESOURCE_TARGET_FAILED', 'resource target get failed', key, err);
   }
   return undefined;
 }
 
-/** True when a Map or plain-object resource target already resolves `key` (fail closed to false). */
+/** True when a Map or plain-object resource target already resolves `key`. */
 export function resourceTargetHas(target, key) {
   if (target === null || target === undefined) return false;
+  if (typeof target !== 'object' && typeof target !== 'function') return false;
   try {
     if (isMapTarget(target)) return target.has(key);
     if (typeof target === 'object') return Object.prototype.hasOwnProperty.call(target, key);
-  } catch {
-    return false;
+  } catch (err) {
+    throw makeImageError('AIR_WEB_BOOT_RESOURCE_TARGET_FAILED', 'resource target has failed', key, err);
   }
   return false;
 }
@@ -1226,7 +868,9 @@ export function resourceTargetSetIfAbsent(target, key, value) {
       return target.get(key) === value;
     }
     if (typeof target === 'object') {
-      if (Object.prototype.hasOwnProperty.call(target, key)) return false;
+      if (!Object.isExtensible(target) && !Object.prototype.hasOwnProperty.call(target, key)) return false;
+      const desc = Object.getOwnPropertyDescriptor(target, key);
+      if (desc && desc.configurable === false) return false;
       Object.defineProperty(target, key, {
         value,
         writable: true,
@@ -1235,8 +879,8 @@ export function resourceTargetSetIfAbsent(target, key, value) {
       });
       return Object.prototype.hasOwnProperty.call(target, key) && target[key] === value;
     }
-  } catch {
-    return false;
+  } catch (err) {
+    throw makeImageError('AIR_WEB_BOOT_RESOURCE_TARGET_FAILED', 'resource target set failed', key, err);
   }
   return false;
 }
@@ -1247,11 +891,13 @@ export function resourceTargetDelete(target, key) {
   try {
     if (isMapTarget(target)) return target.delete(key);
     if (typeof target === 'object' && Object.prototype.hasOwnProperty.call(target, key)) {
+      const desc = Object.getOwnPropertyDescriptor(target, key);
+      if (desc && desc.configurable === false) return false;
       delete target[key];
       return !Object.prototype.hasOwnProperty.call(target, key);
     }
-  } catch {
-    return false;
+  } catch (err) {
+    throw makeImageError('AIR_WEB_BOOT_RESOURCE_TARGET_FAILED', 'resource target delete failed', key, err);
   }
   return false;
 }
@@ -1330,18 +976,15 @@ export function normalizeBootImageRenderingHint(value) {
 export function brokenImageFallbackSize(candidate) {
   let width = null;
   let height = null;
-  try {
-    const wRaw = candidate && candidate.width !== undefined && candidate.width !== null
+  if (candidate !== null && candidate !== undefined && (typeof candidate === 'object' || typeof candidate === 'function')) {
+    const wRaw = candidate.width !== undefined && candidate.width !== null
       ? candidate.width
-      : (candidate ? candidate.naturalWidth : undefined);
-    const hRaw = candidate && candidate.height !== undefined && candidate.height !== null
+      : candidate.naturalWidth;
+    const hRaw = candidate.height !== undefined && candidate.height !== null
       ? candidate.height
-      : (candidate ? candidate.naturalHeight : undefined);
+      : candidate.naturalHeight;
     width = positiveDimension(wRaw);
     height = positiveDimension(hRaw);
-  } catch (err) {
-    width = null;
-    height = null;
   }
   if (width === null || height === null) return Object.freeze({ width: 0, height: 0, broken: true });
   return Object.freeze({ width: Math.trunc(width), height: Math.trunc(height), broken: false });
@@ -1354,15 +997,11 @@ export function brokenImageFallbackSize(candidate) {
  */
 export function finiteImageSize(candidate, fallback) {
   const component = (obj, key) => {
-    try {
-      if (!obj || typeof obj !== 'object') return null;
-      const raw = obj[key];
-      if (raw === null || raw === undefined) return null;
-      const n = Number(raw);
-      return Number.isFinite(n) ? n : null;
-    } catch (err) {
-      return null;
-    }
+    if (!obj || typeof obj !== 'object') return null;
+    const raw = obj[key];
+    if (raw === null || raw === undefined) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
   };
   const width = component(candidate, 'width');
   const height = component(candidate, 'height');

@@ -24,9 +24,9 @@
  *   in one batch are coalesced; a new mutation or `invalidateBoxes()` bumps the generation).
  *   Reentrant reads from inside an active flush/frame never recurse; a refused flush is not
  *   counted as flushed so a later read can retry once the frame finishes.
- * - Until a layout snapshot exists (or for script-created nodes outside the serialized
- *   assembly HTML), the provider falls back to an injected `fallback(node)` layout function
- *   and finally to a viewport-sized rect for the root elements (documentElement/body).
+ * - Nodes without a captured or runtime box resolve to `null` (no invented geometry).
+ *   Injected `fallback` options are accepted for call compatibility but never invoked.
+ *   Runtime box/flush failures throw typed `AirWebLayoutError` errors with `code` and `cause`.
  * - Engine/runtime boxes are document coordinates at scroll 0; the rects handed
  *   to DOM geometry (`getBoundingClientRect`, hit testing) are viewport
  *   coordinates (M1271). `getRect` therefore maps every captured/runtime box
@@ -81,25 +81,27 @@ function isPlainRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function makeLayoutError(code, message, cause) {
+  const err = new Error(message, cause !== undefined ? { cause } : undefined);
+  err.name = 'AirWebLayoutError';
+  err.code = code;
+  if (cause !== undefined) {
+    err.cause = cause;
+    err.details = { cause };
+  }
+  return err;
+}
+
 function resolveSideChannelHooks(assembly) {
   if (!assembly || typeof assembly !== 'object') return null;
-  try {
-    const supplied = assembly.layoutHooks;
-    if (isPlainRecord(supplied)) {
-      const present = SIDE_CHANNEL_HOOKS.some((name) => typeof supplied[name] === 'function');
-      if (present) return supplied;
-    }
-  } catch {
-    // Fall through to rebuilding from the resolver below.
+  const supplied = assembly.layoutHooks;
+  if (isPlainRecord(supplied) && SIDE_CHANNEL_HOOKS.some((name) => typeof supplied[name] === 'function')) {
+    return supplied;
   }
-  try {
-    const resolver = assembly.styleResolver;
-    if (resolver && typeof resolver === 'object') {
-      const hooks = createResolverLayoutHooks(resolver, {});
-      if (SIDE_CHANNEL_HOOKS.some((name) => typeof hooks[name] === 'function')) return hooks;
-    }
-  } catch {
-    // Hook resolution must never break layout capture.
+  const resolver = assembly.styleResolver;
+  if (resolver && typeof resolver === 'object') {
+    const hooks = createResolverLayoutHooks(resolver, {});
+    if (hooks && SIDE_CHANNEL_HOOKS.some((name) => typeof hooks[name] === 'function')) return hooks;
   }
   return null;
 }
@@ -164,15 +166,13 @@ function isStyleRecordLikeForPosition(raw) {
 // 80-word record has no v2 row, so position reads yield null (callers keep
 // the default static shift) and the display check yields false (not hidden).
 function styleRecordWordLength(raw) {
-  try {
-    if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
-    if (ArrayBuffer.isView(raw)) {
-      return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
-    }
-    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number') {
-      return raw.u32.length;
-    }
-  } catch { return 0; }
+  if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
+  if (ArrayBuffer.isView(raw)) {
+    return typeof raw.length === 'number' ? raw.length : Math.floor(raw.byteLength / 4);
+  }
+  if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number') {
+    return raw.u32.length;
+  }
   return 0;
 }
 
@@ -182,26 +182,24 @@ function isV2StyleRecord(raw) {
 }
 
 function v2WordsOf(raw) {
-  try {
-    if (raw instanceof ArrayBuffer) {
-      if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
-      return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  if (raw instanceof ArrayBuffer) {
+    if (raw.byteLength < STYLE_RECORD_V2_STRIDE_WORDS * 4) return null;
+    return new Uint32Array(raw, 0, STYLE_RECORD_V2_STRIDE_WORDS);
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw instanceof Uint32Array) {
+      return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
+        ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
     }
-    if (ArrayBuffer.isView(raw)) {
-      if (raw instanceof Uint32Array) {
-        return raw.length >= STYLE_RECORD_V2_STRIDE_WORDS
-          ? raw.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS) : null;
-      }
-      if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
-        return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
-      }
-      return null;
+    if (raw.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4) {
+      return new Uint32Array(raw.buffer, raw.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
     }
-    if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number'
-      && raw.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
-      return raw.u32;
-    }
-  } catch { return null; }
+    return null;
+  }
+  if (raw && typeof raw === 'object' && raw.u32 && typeof raw.u32.length === 'number'
+    && raw.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS) {
+    return raw.u32;
+  }
   return null;
 }
 
@@ -242,40 +240,34 @@ function cssTextPositionKeyword(text) {
 
 function nodeDirectPositionKeyword(node) {
   if (!node || typeof node !== 'object') return null;
-  try {
-    const direct = positionKeywordOfValue(node.computedPosition)
-      || positionKeywordOfValue(node._position);
-    if (direct) return direct;
-    const fromRecord = recordPositionKeyword(node.styleRecordV2)
-      || recordPositionKeyword(node.styleRecord)
-      || recordPositionKeyword(node._styleRecord)
-      || recordPositionKeyword(node.record);
-    if (fromRecord) return fromRecord;
-    const style = node.style;
-    if (typeof style === 'string') {
-      const parsed = cssTextPositionKeyword(style);
+  const direct = positionKeywordOfValue(node.computedPosition)
+    || positionKeywordOfValue(node._position);
+  if (direct) return direct;
+  const fromRecord = recordPositionKeyword(node.styleRecordV2)
+    || recordPositionKeyword(node.styleRecord)
+    || recordPositionKeyword(node._styleRecord)
+    || recordPositionKeyword(node.record);
+  if (fromRecord) return fromRecord;
+  const style = node.style;
+  if (typeof style === 'string') {
+    const parsed = cssTextPositionKeyword(style);
+    if (parsed) return parsed;
+  } else if (style && typeof style === 'object') {
+    const fromStyle = positionKeywordOfValue(style.position);
+    if (fromStyle) return fromStyle;
+    if (typeof style.getPropertyValue === 'function') {
+      const queried = positionKeywordOfValue(style.getPropertyValue('position'));
+      if (queried) return queried;
+    }
+    if (typeof style.cssText === 'string') {
+      const parsed = cssTextPositionKeyword(style.cssText);
       if (parsed) return parsed;
-    } else if (style && typeof style === 'object') {
-      const fromStyle = positionKeywordOfValue(style.position);
-      if (fromStyle) return fromStyle;
-      if (typeof style.getPropertyValue === 'function') {
-        try {
-          const queried = positionKeywordOfValue(style.getPropertyValue('position'));
-          if (queried) return queried;
-        } catch { /* fall through to cssText */ }
-      }
-      if (typeof style.cssText === 'string') {
-        const parsed = cssTextPositionKeyword(style.cssText);
-        if (parsed) return parsed;
-      }
     }
-    const computed = node.computedStyle;
-    if (computed && typeof computed === 'object') {
-      const fromComputed = positionKeywordOfValue(computed.position);
-      if (fromComputed) return fromComputed;
-    }
-  } catch {
-    return null;
+  }
+  const computed = node.computedStyle;
+  if (computed && typeof computed === 'object') {
+    const fromComputed = positionKeywordOfValue(computed.position);
+    if (fromComputed) return fromComputed;
   }
   return null;
 }
@@ -391,47 +383,6 @@ function shiftRect(rect, dx, dy) {
   return out;
 }
 
-function rectsFromProviderResult(result) {
-  if (result === null || result === undefined) return null;
-  if (Array.isArray(result)) {
-    return result.length > 0 ? normalizeRectOutput(result[0]) : null;
-  }
-  if (typeof result === 'object') {
-    if (Array.isArray(result.clientRects) || Array.isArray(result.rects)) {
-      const list = result.clientRects || result.rects;
-      return list.length > 0 ? normalizeRectOutput(list[0]) : null;
-    }
-    return normalizeRectOutput(result);
-  }
-  return null;
-}
-
-function callFallback(fallback, node, doc) {
-  if (!fallback) return null;
-  try {
-    if (typeof fallback === 'function') {
-      return rectsFromProviderResult(fallback(node, doc));
-    }
-    if (typeof fallback === 'object') {
-      for (const method of ['getRect', 'query', 'getBoundingClientRect']) {
-        if (typeof fallback[method] === 'function') {
-          return rectsFromProviderResult(fallback[method].call(fallback, node));
-        }
-      }
-      for (const method of ['getClientRects', 'clientRects', 'getRects', 'rects']) {
-        if (typeof fallback[method] === 'function') {
-          const list = fallback[method].call(fallback, node);
-          if (Array.isArray(list) && list.length > 0) return normalizeRectOutput(list[0]);
-          return null;
-        }
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function iterableLayoutMap(result) {
   if (!result || typeof result !== 'object') return null;
   if (result instanceof Map) return result;
@@ -460,13 +411,9 @@ function displayIsNoneValue(value) {
 }
 
 function hasHiddenMarker(node) {
-  try {
-    if (node.hidden === true || node._hidden === true) return true;
-    if (node._attrs && typeof node._attrs.has === 'function' && node._attrs.has('hidden')) return true;
-    if (typeof node.getAttribute === 'function' && node.getAttribute('hidden') !== null) return true;
-  } catch {
-    // Attribute probes are best effort.
-  }
+  if (node.hidden === true || node._hidden === true) return true;
+  if (node._attrs && typeof node._attrs.has === 'function' && node._attrs.has('hidden')) return true;
+  if (typeof node.getAttribute === 'function' && node.getAttribute('hidden') !== null) return true;
   return false;
 }
 
@@ -475,15 +422,9 @@ function nodeSelfDisplayNone(node) {
   for (const candidate of [node.styleRecordV2, node.styleRecord, node._styleRecord, node.record]) {
     if (!candidate || typeof candidate !== 'object') continue;
     if (isStyleRecordLikeForPosition(candidate)) {
-      try {
-        if (isV2StyleRecord(candidate)) {
-          const words = v2WordsOf(candidate);
-          if (words && v2DisplayIsNone(words)) return true;
-        }
-        // Legacy 80-word record without a v2 row: no display slot is read
-        // (documented non-v1 default -> not display:none).
-      } catch {
-        // Ignore malformed records.
+      if (isV2StyleRecord(candidate)) {
+        const words = v2WordsOf(candidate);
+        if (words && v2DisplayIsNone(words)) return true;
       }
     } else if (displayIsNoneValue(candidate.display) || displayIsNoneValue(candidate.DISPLAY)) {
       return true;
@@ -494,11 +435,7 @@ function nodeSelfDisplayNone(node) {
     if (/(?:^|;)\s*display\s*:\s*none\b/i.test(style)) return true;
   } else if (style && typeof style === 'object') {
     if (displayIsNoneValue(style.display)) return true;
-    try {
-      if (typeof style.getPropertyValue === 'function' && displayIsNoneValue(style.getPropertyValue('display'))) return true;
-    } catch {
-      // Ignore getter failures.
-    }
+    if (typeof style.getPropertyValue === 'function' && displayIsNoneValue(style.getPropertyValue('display'))) return true;
     if (typeof style.cssText === 'string' && /(?:^|;)\s*display\s*:\s*none\b/i.test(style.cssText)) return true;
   }
   const computed = node.computedStyle;
@@ -661,7 +598,7 @@ export function createLayoutFeedback(options = {}) {
   const getViewport = typeof options.getViewport === 'function'
     ? options.getViewport
     : () => ({ width: 800, height: 600, dpr: 1 });
-  const fallback = options.fallback !== undefined && options.fallback !== null ? options.fallback : null;
+  // 'fallback' option is accepted for caller compatibility and never invoked (ADR-037).
   const flushGeometry = typeof options.flushGeometry === 'function' ? options.flushGeometry : null;
 
   let boxes = new WeakMap();
@@ -768,14 +705,7 @@ export function createLayoutFeedback(options = {}) {
   }
 
   function observeDocDirty() {
-    let dirty = false;
-    if (doc && typeof doc.hasPendingDirty === 'function') {
-      try {
-        dirty = doc.hasPendingDirty() === true;
-      } catch {
-        dirty = false;
-      }
-    }
+    const dirty = Boolean(doc && typeof doc.hasPendingDirty === 'function' && doc.hasPendingDirty() === true);
     if (dirty && !docDirtyTracked) {
       docDirtyTracked = true;
       dirtyGeneration += 1;
@@ -804,8 +734,8 @@ export function createLayoutFeedback(options = {}) {
     try {
       stats.geometryFlushCalls += 1;
       outcome = flushGeometry(node);
-    } catch {
-      outcome = false;
+    } catch (err) {
+      throw makeLayoutError('AIR_WEB_BOOT_LAYOUT_FLUSH_FAILED', 'layout geometry flush failed', err);
     } finally {
       flushing = false;
     }
@@ -820,34 +750,9 @@ export function createLayoutFeedback(options = {}) {
     // Re-sample live dirty state: when the flush cleared the document, a later mutation
     // starts a new dirty generation even without an intervening clean read. When dirty
     // state survives the flush (refused/partial), keep it tracked so reads do not loop.
-    let stillDirty = false;
-    if (doc && typeof doc.hasPendingDirty === 'function') {
-      try {
-        stillDirty = doc.hasPendingDirty() === true;
-      } catch {
-        stillDirty = false;
-      }
-    }
+    const stillDirty = Boolean(doc && typeof doc.hasPendingDirty === 'function' && doc.hasPendingDirty() === true);
     docDirtyTracked = stillDirty;
     return true;
-  }
-
-  function rootFallback(node) {
-    if (!doc) return null;
-    if (node === doc || node === doc.documentElement || node === doc.body) {
-      // Baseline behavior for the miss path only: root rects size from the
-      // live viewport (stub engines without a capture context rely on
-      // this). Captured hits never reach here, so the mid-frame
-      // readLiveViewport side effects cannot fire during a layout pass.
-      const vp = getViewport();
-      const width = vp && Number.isFinite(vp.width) && vp.width > 0 ? vp.width : 0;
-      const height = vp && Number.isFinite(vp.height) && vp.height > 0 ? vp.height : 0;
-      stats.rootFallback += 1;
-      return {
-        x: 0, y: 0, width, height, left: 0, top: 0, right: width, bottom: height, clipRect: null,
-      };
-    }
-    return null;
   }
 
   function queryRuntimeBox(target) {
@@ -856,19 +761,21 @@ export function createLayoutFeedback(options = {}) {
     if (runtimeBinding.getLayoutBox) {
       try {
         return { available: true, rect: normalizeRectOutput(runtimeBinding.getLayoutBox(target)) };
-      } catch {
-        return { available: false, rect: null };
+      } catch (err) {
+        throw makeLayoutError('AIR_WEB_BOOT_LAYOUT_QUERY_FAILED', 'runtime getLayoutBox query failed', err);
       }
     }
     if (runtimeBinding.layoutBoxes) {
       try {
         if (runtimeBoxesCache === null) runtimeBoxesCache = runtimeBinding.layoutBoxes();
         const map = runtimeBoxesCache;
-        if (!map || typeof map.get !== 'function') return { available: false, rect: null };
+        if (!map || typeof map.get !== 'function') {
+          throw new TypeError('runtime layoutBoxes() did not return a Map-like object');
+        }
         return { available: true, rect: normalizeRectOutput(map.get(target)) };
-      } catch {
+      } catch (err) {
         runtimeBoxesCache = null;
-        return { available: false, rect: null };
+        throw makeLayoutError('AIR_WEB_BOOT_LAYOUT_QUERY_FAILED', 'runtime layoutBoxes query failed', err);
       }
     }
     return { available: false, rect: null };
@@ -900,22 +807,18 @@ export function createLayoutFeedback(options = {}) {
   // only consulted when the window scroll is non-zero, and only `fixed` (or
   // an ancestor's) changes the mapping — a miss lands on the plain shift.
   function resolverPositionKeywordOf(target, node) {
-    try {
-      for (const candidate of [target, node]) {
-        if (!candidate || typeof candidate !== 'object') continue;
-        if (positionCache.has(candidate)) {
-          const hit = positionCache.get(candidate);
-          if (hit) return hit;
-          continue;
-        }
-        const keyword = recordPositionKeyword(candidate.styleRecord)
-          || recordPositionKeyword(candidate._styleRecord)
-          || recordPositionKeyword(candidate.record);
-        positionCache.set(candidate, keyword);
-        if (keyword) return keyword;
+    for (const candidate of [target, node]) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      if (positionCache.has(candidate)) {
+        const hit = positionCache.get(candidate);
+        if (hit) return hit;
+        continue;
       }
-    } catch {
-      return null;
+      const keyword = recordPositionKeyword(candidate.styleRecord)
+        || recordPositionKeyword(candidate._styleRecord)
+        || recordPositionKeyword(candidate.record);
+      positionCache.set(candidate, keyword);
+      if (keyword) return keyword;
     }
     return null;
   }
@@ -988,18 +891,14 @@ export function createLayoutFeedback(options = {}) {
       hops += 1;
       const meta = metaOf(cur);
       if (meta) {
-        try {
-          const normalized = normalizeStickyMetaLocal(meta);
-          if (normalized) {
-            const disp = computeStickyDisplacementLocal(normalized, { scrollX: scroll.x, scrollY: scroll.y }, viewportSize);
-            if (disp.dx !== 0 || disp.dy !== 0) {
-              dx += disp.dx;
-              dy += disp.dy;
-              found = true;
-            }
+        const normalized = normalizeStickyMetaLocal(meta);
+        if (normalized) {
+          const disp = computeStickyDisplacementLocal(normalized, { scrollX: scroll.x, scrollY: scroll.y }, viewportSize);
+          if (disp.dx !== 0 || disp.dy !== 0) {
+            dx += disp.dx;
+            dy += disp.dy;
+            found = true;
           }
-        } catch {
-          // One malformed sticky record never breaks rect queries.
         }
       }
       const parent = cur.parentNode;
@@ -1091,13 +990,6 @@ export function createLayoutFeedback(options = {}) {
         return toViewportRect(node, target, copyRect(captured));
       }
     }
-    const fb = callFallback(fallback, node, doc);
-    if (fb) {
-      stats.fallbackHits += 1;
-      return copyRect(fb);
-    }
-    const root = rootFallback(node);
-    if (root) return root;
     stats.misses += 1;
     return null;
   }
@@ -1145,34 +1037,17 @@ export function createLayoutFeedback(options = {}) {
     if (!engineBinding && engine && typeof engine.layoutTree === 'function') {
       const original = engine.layoutTree;
       const wrapped = function layoutTreeCapturing(rootNode, ctx) {
-        let effectiveCtx = ctx;
-        try {
-          effectiveCtx = withSideChannelHooks(ctx, sideChannelHooks);
-        } catch {
-          effectiveCtx = ctx;
-        }
+        const effectiveCtx = withSideChannelHooks(ctx, sideChannelHooks);
         const result = original.call(engine, rootNode, effectiveCtx);
-        try {
-          // M1271: pin scroll offsets from the viewport this layout pass
-          // actually used (ctx.viewport, already normalized by the
-          // caller). Never read the injected getViewport() here — see
-          // captureLayoutResult.
-          captureLayoutResult(
-            result,
-            effectiveCtx && typeof effectiveCtx === 'object' ? effectiveCtx.viewport : null,
-            { runtimePass: isRuntimeLayoutContext(effectiveCtx) },
-          );
-        } catch {
-          // Capture failures never break layout.
-        }
+        captureLayoutResult(
+          result,
+          effectiveCtx && typeof effectiveCtx === 'object' ? effectiveCtx.viewport : null,
+          { runtimePass: isRuntimeLayoutContext(effectiveCtx) },
+        );
         return result;
       };
-      try {
-        engine.layoutTree = wrapped;
-        engineBinding = { engine, original, wrapped };
-      } catch {
-        engineBinding = null;
-      }
+      engine.layoutTree = wrapped;
+      engineBinding = { engine, original, wrapped };
     }
     return 0;
   }
@@ -1187,12 +1062,8 @@ export function createLayoutFeedback(options = {}) {
     positionCache = new WeakMap();
     capturedViewport = null;
     if (engineBinding) {
-      try {
-        if (engineBinding.engine.layoutTree === engineBinding.wrapped) {
-          engineBinding.engine.layoutTree = engineBinding.original;
-        }
-      } catch {
-        // Best-effort restore.
+      if (engineBinding.engine.layoutTree === engineBinding.wrapped) {
+        engineBinding.engine.layoutTree = engineBinding.original;
       }
       engineBinding = null;
     }

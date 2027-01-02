@@ -462,18 +462,13 @@ test('M1271 scroll 0 leaves every rect byte-identical to the captured box', () =
   } finally { fb.detach(); }
 });
 
-test('M1271 root fallback stays the viewport rect under scroll', () => {
+test('ADR-037: root nodes without captured box return null (no rootFallback invention)', () => {
   const doc = buildDocumentFromHtml('<html><body></body></html>');
-  const fb = createLayoutFeedback({
-    doc,
-    getViewport: () => ({ width: 800, height: 600, scrollY: 500, dpr: 1 }),
-  });
+  const fb = createLayoutFeedback({ doc, getViewport: () => ({ width: 800, height: 600, scrollY: 500, dpr: 1 }) });
   fb.attach();
-  // Pin the viewport via a capture context (root fallback reads the pinned
-  // viewport; the module never re-reads getViewport()).
   fb.captureLayoutResult({ nodes: new Map() }, { width: 800, height: 600, scrollY: 500, dpr: 1 });
   try {
-    assertRect(fb.getRect(doc.documentElement), { x: 0, y: 0, width: 800, height: 600 }, 'documentElement fallback');
-    assertRect(fb.getRect(doc.body), { x: 0, y: 0, width: 800, height: 600 }, 'body fallback');
+    assert.equal(fb.getRect(doc.documentElement), null);
+    assert.equal(fb.getRect(doc.body), null);
   } finally { fb.detach(); }
 });
