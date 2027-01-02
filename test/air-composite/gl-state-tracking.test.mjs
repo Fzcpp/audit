@@ -453,12 +453,10 @@ test('gl-state-tracker: shared mutable getParameter viewport/scissor arrays are 
   assert.deepEqual(env.errors, []);
 });
 
-test('gl-state-tracker: un-wrappable GL context falls back to per-snapshot reads and still restores state', () => {
+test('gl-state-tracker: un-wrappable GL context fails closed with typed GLTRACKER_WRAP_FAILED', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   const host = createHostState(env);
   applyHostState(env, host);
-  // Non-writable method makes installing the mutator wrappers fail closed to
-  // the previous per-snapshot getParameter fallback.
   Object.defineProperty(env.gl, 'viewport', {
     value: env.gl.viewport,
     writable: false,
@@ -467,29 +465,29 @@ test('gl-state-tracker: un-wrappable GL context falls back to per-snapshot reads
   const queries = instrumentStateQueries(env);
   const comp = createLayerCompositor({ gl: env.gl, fboPool: createFboPool({ gl: env.gl }) });
 
-  const h1 = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
-  // The group's own viewport write goes through the non-writable method in
-  // the mock (it still works because it was the same value); mutate the rest
-  // of the state directly to prove restore works in fallback mode.
-  env.gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, null);
-  env.gl.useProgram(host.otherProgram);
-  env.gl.blendFuncSeparate(GL.ONE, GL.ZERO, GL.ONE, GL.ZERO);
-  comp.endGroup(h1);
-  assert.equal(env.state.framebuffers.draw, host.fb, 'fallback restores framebuffer');
-  assert.equal(env.state.currentProgram, host.program, 'fallback restores program');
-  assert.deepEqual(env.state.blendFunc, host.blendFunc, 'fallback restores blend factors');
-  const firstCount = queries.count();
-  assert.ok(firstCount > 0);
-
-  const h2 = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
-  comp.endGroup(h2);
-  assert.equal(env.state.framebuffers.draw, host.fb, 'fallback restores on later group');
-  assert.ok(queries.count() > firstCount, 'fallback re-reads via getParameter per snapshot');
+  assert.throws(
+    () => comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] }),
+    (err) => err && err.code === 'GLTRACKER_WRAP_FAILED'
+      && err.cause instanceof TypeError
+      && /viewport/.test(err.cause.message),
+  );
+  assert.throws(
+    () => readTrackedViewport(env.gl),
+    (err) => err && err.code === 'GLTRACKER_WRAP_FAILED',
+  );
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(comp.getStats().leaked, 0);
+  assert.equal(env.state.currentProgram, host.program, 'no composite draw ran on un-wrappable context');
+  assert.equal(env.state.framebuffers.draw, host.fb, 'caller framebuffer untouched');
+  const afterFailure = queries.count();
+  assert.throws(
+    () => comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] }),
+    (err) => err && err.code === 'GLTRACKER_WRAP_FAILED',
+  );
+  assert.ok(afterFailure > 0 && queries.count() - afterFailure <= 35, 'failed wrapper install never falls back to per-snapshot polling');
 });
 
-test('gl-state-tracker: GL context without getParameter keeps the legacy no-state-query behavior', () => {
+test('gl-state-tracker: GL context without getParameter fails closed with typed GLTRACKER_GET_PARAMETER_MISSING', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   const host = createHostState(env);
   applyHostState(env, host);
@@ -499,18 +497,26 @@ test('gl-state-tracker: GL context without getParameter keeps the legacy no-stat
     gl: env.gl,
     layers: [{ run: () => { layerRuns += 1; env.gl.viewport(1, 2, 3, 4); } }],
   });
-  const res = pipeline.composite(compositeCtx());
-  assert.equal(res.ok, true);
-  assert.equal(layerRuns, 1, 'layers still run on a partial GL without getParameter');
-  assert.deepEqual(env.state.viewport, [1, 2, 3, 4], 'restore is skipped when no state query channel exists');
+  assert.throws(
+    () => pipeline.composite(compositeCtx()),
+    (err) => err && err.code === 'ERR_AIR_COMPOSITE_PIPELINE_FAILED'
+      && err.cause && err.cause.code === 'GLTRACKER_GET_PARAMETER_MISSING',
+  );
+  assert.equal(layerRuns, 0, 'layers never run when getParameter is missing');
+  assert.deepEqual(env.state.viewport, host.viewport, 'viewport stays untouched on fail-closed path');
   pipeline.dispose();
 
-  const comp = createLayerCompositor({ gl: env.gl, fboPool: createFboPool({ gl: env.gl }) });
-  const h = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
-  comp.endGroup(h);
+  assert.throws(
+    () => readTrackedViewport(env.gl),
+    (err) => err && err.code === 'GLTRACKER_GET_PARAMETER_MISSING',
+  );
+  const comp = createLayerCompositor({ gl: env.gl, fboPool: createQueryFreePool(env) });
+  assert.throws(
+    () => comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] }),
+    (err) => err && err.code === 'GLTRACKER_GET_PARAMETER_MISSING',
+  );
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(comp.getStats().leaked, 0);
-  assert.deepEqual(env.errors, []);
 });
 
 test('gl-state-tracker: applyGroups reuses the tracked snapshot across frames, including group error unwind', () => {

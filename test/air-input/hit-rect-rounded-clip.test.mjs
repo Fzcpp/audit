@@ -1097,12 +1097,16 @@ test('KT16-12 adapter fault injection on non-writable wasm exports: typed errors
       } finally {
         r._rect = original;
       }
-      // Invalid hitTestDocument / collect inputs fail closed to null / [].
-      assert.equal(adapter.hitTestDocument(null), null);
-      assert.equal(adapter.hitTestDocument({}), null);
-      assert.equal(adapter.hitTestDocument({ doc: d, x: NaN, y: 0, getLayoutOf: layout }), null);
-      assert.deepEqual(adapter.collectHitElementsAtPoint(d, NaN, 0), []);
-      assert.deepEqual(adapter.collectHitElementsAtPoint(null, 0, 0), []);
+      // Invalid hitTestDocument / collect inputs throw typed INVALID_OPTIONS (never silent miss).
+      for (const call of [
+        () => adapter.hitTestDocument(null),
+        () => adapter.hitTestDocument({}),
+        () => adapter.hitTestDocument({ doc: d, x: NaN, y: 0, getLayoutOf: layout }),
+        () => adapter.collectHitElementsAtPoint(d, NaN, 0),
+        () => adapter.collectHitElementsAtPoint(null, 0, 0),
+      ]) {
+        assert.throws(call, (err) => err.code === HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS);
+      }
     } finally {
       adapter.dispose();
     }
