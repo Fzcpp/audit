@@ -69,15 +69,34 @@ const flagsMemo = {
 function pushString(s) {
   const str = typeof s === 'string' ? s : String(s);
   const len = str.length;
-  lastStringOff = stringUnitsLen * 2;
-  if (stringUnitsLen + len > scratchStrings.length) {
-    let cap = scratchStrings.length;
-    while (cap < stringUnitsLen + len) cap *= 2;
+  const start = stringUnitsLen;
+  lastStringOff = start * 2;
+  if (len === 0) return 0;
+  const end = start + len;
+  let u = scratchStrings;
+  if (end > u.length) {
+    let cap = u.length;
+    while (cap < end) cap *= 2;
     const next = new Uint16Array(cap);
-    next.set(scratchStrings.subarray(0, stringUnitsLen));
+    next.set(u.subarray(0, start));
     scratchStrings = next;
+    u = next;
   }
-  for (let i = 0; i < len; i++) scratchStrings[stringUnitsLen++] = str.charCodeAt(i);
+  let w = start;
+  let i = 0;
+  for (; i <= len - 8; i += 8) {
+    u[w] = str.charCodeAt(i);
+    u[w + 1] = str.charCodeAt(i + 1);
+    u[w + 2] = str.charCodeAt(i + 2);
+    u[w + 3] = str.charCodeAt(i + 3);
+    u[w + 4] = str.charCodeAt(i + 4);
+    u[w + 5] = str.charCodeAt(i + 5);
+    u[w + 6] = str.charCodeAt(i + 6);
+    u[w + 7] = str.charCodeAt(i + 7);
+    w += 8;
+  }
+  for (; i < len; i++) u[w++] = str.charCodeAt(i);
+  stringUnitsLen = end;
   return len;
 }
 
@@ -244,32 +263,44 @@ export function encodeVq1Snapshot(root, options = {}) {
       classCount = clsArr.length;
       if (classCount) {
         classRefIndex = classLen >>> 1;
+        const endCls = classLen + classCount * 2;
+        if (endCls > classBuf.length) {
+          let cap = classBuf.length * 2;
+          while (cap < endCls) cap *= 2;
+          const next = new Uint32Array(cap);
+          next.set(classBuf.subarray(0, classLen));
+          classBuf = next;
+        }
+        let cw = classLen;
         for (let ci = 0; ci < classCount; ci++) {
           const cl = pushString(clsArr[ci]);
-          if (classLen + 2 > classBuf.length) {
-            const next = new Uint32Array(classBuf.length * 2);
-            next.set(classBuf.subarray(0, classLen));
-            classBuf = next;
-          }
-          classBuf[classLen++] = lastStringOff;
-          classBuf[classLen++] = cl;
+          classBuf[cw] = lastStringOff;
+          classBuf[cw + 1] = cl;
+          cw += 2;
         }
+        classLen = cw;
       }
     } else {
       const tokens = parseClassList(readAttr(el, 'class') ?? '');
       classCount = tokens.length;
       if (classCount) {
         classRefIndex = classLen >>> 1;
+        const endCls = classLen + classCount * 2;
+        if (endCls > classBuf.length) {
+          let cap = classBuf.length * 2;
+          while (cap < endCls) cap *= 2;
+          const next = new Uint32Array(cap);
+          next.set(classBuf.subarray(0, classLen));
+          classBuf = next;
+        }
+        let cw = classLen;
         for (let ci = 0; ci < classCount; ci++) {
           const cl = pushString(tokens[ci]);
-          if (classLen + 2 > classBuf.length) {
-            const next = new Uint32Array(classBuf.length * 2);
-            next.set(classBuf.subarray(0, classLen));
-            classBuf = next;
-          }
-          classBuf[classLen++] = lastStringOff;
-          classBuf[classLen++] = cl;
+          classBuf[cw] = lastStringOff;
+          classBuf[cw + 1] = cl;
+          cw += 2;
         }
+        classLen = cw;
       }
     }
     let attrRefIndex = VQ1_NO_INDEX;
