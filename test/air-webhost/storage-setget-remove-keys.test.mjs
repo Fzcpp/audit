@@ -402,3 +402,15 @@ test('two instances stay isolated; resolver instances do not share state', () =>
   local.clear();
   assert.equal(local.getItem('level'), null);
 });
+
+test('hostile key/value coercions throw typed errors with cause and leave storage unmodified', () => {
+  const storage = createMemoryStorage({ a: '1' });
+  const cause = new Error('coerce failure');
+  const hostile = { toString() { throw cause; } };
+  assert.throws(() => storage.setItem('b', hostile), (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED' && err.cause === cause);
+  assert.throws(() => storage.setItem(hostile, '2'), (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED' && err.cause === cause);
+  assert.throws(() => storage.removeItem(hostile), (err) => err && err.code === 'WEBHOST_STORAGE_STRING_COERCE_FAILED');
+  assert.equal(storage.length, 1);
+  assert.equal(storage.getItem('a'), '1');
+  assert.equal(storage.getItem('b'), null);
+});

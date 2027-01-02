@@ -420,21 +420,30 @@ function readFbValue(value, fallback) {
 const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
 const GL_CAP_KEYS = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
 
-// HOTC07: one shared helper (exact call arity preserved so host mocks see the
-// same argument lists) drives the restore steps: no per-GL-call closure or
-// rest args array is allocated in restoreGLState.
-function attemptGLStep(state, gl, method, a0, a1, a2, a3) {
+// HOTC07: one shared helper drives the restore steps with exact call arity and
+// `this === gl` (no per-GL-call closure or rest args array). Errors are thrown
+// to the caller's drain runner, which records the first failure, attempts all
+// remaining steps in order, then rethrows the first error (ADR-038 F2).
+function attemptGLStep(gl, method, args, capKey) {
+  const fn = gl[method];
+  if (typeof fn !== 'function') return;
+  if (capKey !== undefined) {
+    fn.call(gl, enumOf(gl, capKey));
+  } else {
+    fn.apply(gl, args);
+  }
+}
+
+function runGLStepsFrom(gl, steps, box, start) {
+  let i = start;
   try {
-    const fn = gl[method];
-    if (typeof fn !== 'function') return;
-    const arity = arguments.length - 3;
-    if (arity >= 4) fn.call(gl, a0, a1, a2, a3);
-    else if (arity === 3) fn.call(gl, a0, a1, a2);
-    else if (arity === 2) fn.call(gl, a0, a1);
-    else if (arity === 1) fn.call(gl, a0);
-    else fn.call(gl);
+    for (; i < steps.length; i++) {
+      attemptGLStep(gl, steps[i][0], steps[i][1], steps[i][2]);
+    }
+    return box.error;
   } catch (err) {
-    if (state.error === null) state.error = err;
+    if (box.error === null) box.error = err;
+    throw runGLStepsFrom(gl, steps, box, i + 1);
   }
 }
 
@@ -462,21 +471,19 @@ function restoreGLState(gl, saved) {
   // throws, so a failing framebuffer bind can never skip the exact viewport /
   // scissor / cap restore that follows; the first failure is rethrown once
   // all steps ran.
-  const state = { error: null };
-  attemptGLStep(state, gl, 'bindFramebuffer', drawTarget, saved.drawFb);
-  attemptGLStep(state, gl, 'bindFramebuffer', readTarget, saved.readFb);
-  if (saved.viewport) {
-    attemptGLStep(state, gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
-  }
-  if (saved.scissorBox) {
-    attemptGLStep(state, gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
-  }
-  attemptGLStep(state, gl, 'useProgram', saved.prog || null);
+  const box = { error: null };
+  const steps = [
+    ['bindFramebuffer', [drawTarget, saved.drawFb]],
+    ['bindFramebuffer', [readTarget, saved.readFb]],
+  ];
+  if (saved.viewport) steps.push(['viewport', saved.viewport]);
+  if (saved.scissorBox) steps.push(['scissor', saved.scissorBox]);
+  steps.push(['useProgram', [saved.prog || null]]);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
-    attemptGLStep(state, gl, 'bindVertexArray', saved.vao || null);
+    steps.push(['bindVertexArray', [saved.vao || null]]);
   }
   if (saved.clearColor && typeof gl.clearColor === 'function') {
-    attemptGLStep(state, gl, 'clearColor', saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
+    steps.push(['clearColor', saved.clearColor]);
   }
   // M462: skip cap restores whose live tracked value already equals the
   // saved entry value; the tracked read is query-free and never touches the
@@ -487,14 +494,7 @@ function restoreGLState(gl, saved) {
     const key = GL_CAP_KEYS[i];
     if (saved.caps[key] === undefined) continue;
     if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
-    let capEnum;
-    try {
-      capEnum = enumOf(gl, key);
-    } catch (err) {
-      if (state.error === null) state.error = err;
-      continue;
-    }
-    attemptGLStep(state, gl, saved.caps[key] ? 'enable' : 'disable', capEnum);
+    steps.push([saved.caps[key] ? 'enable' : 'disable', null, key]);
   }
   const b = saved.blend;
   const rgbSrc = b[0];
@@ -503,26 +503,38 @@ function restoreGLState(gl, saved) {
     const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
     if (typeof gl.blendFuncSeparate === 'function') {
-      attemptGLStep(state, gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
+      steps.push(['blendFuncSeparate', [rgbSrc, rgbDst, srcAlpha, dstAlpha]]);
     } else if (typeof gl.blendFunc === 'function') {
-      attemptGLStep(state, gl, 'blendFunc', rgbSrc, rgbDst);
+      steps.push(['blendFunc', [rgbSrc, rgbDst]]);
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
     if (typeof gl.blendEquationSeparate === 'function') {
-      attemptGLStep(state, gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+      steps.push(['blendEquationSeparate', [b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]]]);
     } else if (typeof gl.blendEquation === 'function') {
-      attemptGLStep(state, gl, 'blendEquation', b[4]);
+      steps.push(['blendEquation', [b[4]]]);
     }
   }
-  attemptGLStep(state, gl, 'activeTexture', texture0);
-  attemptGLStep(state, gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  steps.push(['activeTexture', [texture0]]);
+  steps.push(['bindTexture', [textureTarget, saved.unit0Binding]]);
   if (saved.activeTex !== texture0) {
-    attemptGLStep(state, gl, 'activeTexture', saved.activeTex);
-    attemptGLStep(state, gl, 'bindTexture', textureTarget, saved.activeBinding);
+    steps.push(['activeTexture', [saved.activeTex]]);
+    steps.push(['bindTexture', [textureTarget, saved.activeBinding]]);
   }
-  attemptGLStep(state, gl, 'activeTexture', saved.activeTex);
-  if (state.error !== null) throw state.error;
+  steps.push(['activeTexture', [saved.activeTex]]);
+  const firstError = runGLStepsFrom(gl, steps, box, 0);
+  if (firstError !== null) throw firstError;
+}
+
+function runStepListFrom(steps, box, start) {
+  let i = start;
+  try {
+    for (; i < steps.length; i++) steps[i]();
+    return box.error;
+  } catch (err) {
+    if (box.error === null) box.error = err;
+    throw runStepListFrom(steps, box, i + 1);
+  }
 }
 
 function sameGlVec4(a, b) {
@@ -542,14 +554,9 @@ function applyGLStateTransition(gl, current, target) {
   const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  let firstError = null;
-  const attempt = (fn) => {
-    try {
-      fn();
-    } catch (err) {
-      if (firstError === null) firstError = err;
-    }
-  };
+  const box = { error: null };
+  const steps = [];
+  const attempt = (fn) => { steps.push(fn); };
   if (target.drawFb !== current.drawFb) {
     attempt(() => callIf(gl, 'bindFramebuffer', drawTarget, target.drawFb));
   }
@@ -630,6 +637,7 @@ function applyGLStateTransition(gl, current, target) {
       attempt(() => callIf(gl, 'bindTexture', textureTarget, target.activeBinding === undefined ? null : target.activeBinding));
     }
   }
+  const firstError = runStepListFrom(steps, box, 0);
   if (firstError !== null) throw firstError;
 }
 

@@ -1054,11 +1054,9 @@ export function createBrowserHost(env, options) {
       image.onload = () => {
         if (settled) return;
         settled = true;
-        try {
+        void (async () => {
           resolve(normalizeDecoded(image));
-        } catch (err) {
-          reject(err);
-        }
+        })().catch(reject);
       };
       image.onerror = (event) => {
         if (settled) return;

@@ -8,16 +8,16 @@
  * window.localStorage / window.sessionStorage). This module also resolves
  * an injected storage-like implementation or a plain-object seed.
  *
- * Conversion contract (deliberate divergence from Web IDL, load-bearing for
- * the AIR host): keys and values go through a guarded String() that NEVER
- * throws through the host boundary — a throwing toString/toPrimitive, a
- * Symbol, or a null-prototype object without toString yields the empty
- * string, mirroring the safeString guards in other air-* modules. Plain
- * String() would instead propagate the host-side exception into guest game
- * code. Numbers, booleans, null and undefined still coerce exactly as
- * String() does ("undefined", "null"), which matches the Web IDL DOMString
- * conversion the existing tests pin; missing keys return null (strict),
- * never undefined, and "" is a stored value distinct from missing.
+ * Conversion contract (fail-closed, ADR-038 F2): primitive values (string,
+ * number, boolean, bigint, symbol, null, undefined) convert via String()
+ * without throwing; object/function keys and values go through String()
+ * inside a fail-closed catch, so a throwing toString/toPrimitive/valueOf or
+ * a null-prototype object without toString throws WebStorageFailClosedError
+ * with code 'WEBHOST_STORAGE_STRING_COERCE_FAILED' and `cause`. key(index)
+ * coercion failures throw 'WEBHOST_STORAGE_INDEX_COERCE_FAILED', and seed
+ * property getter failures throw 'WEBHOST_STORAGE_SEED_GETTER_FAILED'.
+ * Missing keys return null (strict), never undefined, and "" is a stored
+ * value distinct from missing.
  *
  * Named access (storage.foo) goes through a Proxy: reads, writes,
  * deletes, the `in` operator, Object.defineProperty() and enumeration
@@ -45,12 +45,25 @@
  * Proxy-invariant limitation).
  */
 
+class WebStorageFailClosedError extends Error {
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'WebStorageFailClosedError';
+    this.code = code;
+    if (cause !== undefined && this.cause === undefined) this.cause = cause;
+  }
+}
+
 function safeDomString(value) {
-  if (typeof value === 'string') return value;
+  const type = typeof value;
+  if (type === 'string') return value;
+  if (value === null || type === 'number' || type === 'boolean' || type === 'bigint' || type === 'symbol' || type === 'undefined') {
+    return String(value);
+  }
   try {
     return String(value);
-  } catch {
-    return '';
+  } catch (err) {
+    throw new WebStorageFailClosedError('WEBHOST_STORAGE_STRING_COERCE_FAILED', 'storage key/value String() coercion failed', err);
   }
 }
 
@@ -58,8 +71,8 @@ function toStorageIndex(index) {
   let n;
   try {
     n = Number(index);
-  } catch {
-    return null;
+  } catch (err) {
+    throw new WebStorageFailClosedError('WEBHOST_STORAGE_INDEX_COERCE_FAILED', 'storage.key() index Number() coercion failed', err);
   }
   if (!Number.isFinite(n)) return null;
   return Math.trunc(n) >>> 0;
@@ -111,8 +124,8 @@ export function createMemoryStorage(initial) {
       let value;
       try {
         value = initial[key];
-      } catch {
-        continue;
+      } catch (err) {
+        throw new WebStorageFailClosedError('WEBHOST_STORAGE_SEED_GETTER_FAILED', `storage seed property "${key}" getter threw`, err);
       }
       seed(key, value);
     }
