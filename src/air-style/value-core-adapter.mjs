@@ -440,11 +440,25 @@ function currentMemoryBuffer(memory) {
 
 /** Pure-JS UTF-8 encoder (no host encoder dependency; unpaired surrogates map to U+FFFD). */
 function encodeUtf8(text) {
-  const out = [];
-  for (let i = 0; i < text.length; i += 1) {
+  const length = text.length;
+  let ascii = true;
+  for (let i = 0; i < length; i += 1) {
+    if (text.charCodeAt(i) >= 0x80) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) {
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < length; i += 1) bytes[i] = text.charCodeAt(i);
+    return bytes;
+  }
+  const out = new Uint8Array(length * 3);
+  let pos = 0;
+  for (let i = 0; i < length; i += 1) {
     let code = text.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      const next = i + 1 < length ? text.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
         i += 1;
@@ -455,21 +469,26 @@ function encodeUtf8(text) {
       code = 0xfffd;
     }
     if (code < 0x80) {
-      out.push(code);
+      out[pos] = code;
+      pos += 1;
     } else if (code < 0x800) {
-      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      out[pos] = 0xc0 | (code >> 6);
+      out[pos + 1] = 0x80 | (code & 0x3f);
+      pos += 2;
     } else if (code < 0x10000) {
-      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      out[pos] = 0xe0 | (code >> 12);
+      out[pos + 1] = 0x80 | ((code >> 6) & 0x3f);
+      out[pos + 2] = 0x80 | (code & 0x3f);
+      pos += 3;
     } else {
-      out.push(
-        0xf0 | (code >> 18),
-        0x80 | ((code >> 12) & 0x3f),
-        0x80 | ((code >> 6) & 0x3f),
-        0x80 | (code & 0x3f),
-      );
+      out[pos] = 0xf0 | (code >> 18);
+      out[pos + 1] = 0x80 | ((code >> 12) & 0x3f);
+      out[pos + 2] = 0x80 | ((code >> 6) & 0x3f);
+      out[pos + 3] = 0x80 | (code & 0x3f);
+      pos += 4;
     }
   }
-  return Uint8Array.from(out);
+  return pos === out.length ? out : out.slice(0, pos);
 }
 
 /** Pure-JS strict UTF-8 decoder over a copied byte array; invalid bytes fail closed. */
@@ -800,7 +819,7 @@ function probeMeasuredCh(root, operation) {
 }
 
 function normalizeOptions(options, operation) {
-  if (options === undefined || options === null) return {};
+  if (options === undefined || options === null) return EMPTY_OPTIONS;
   if (typeof options !== 'object' || Array.isArray(options)) {
     throw new ValueCoreAdapterError(
       `value core adapter: ${operation} options must be an object when provided`,
@@ -964,18 +983,65 @@ function readColorObjectOption(raw, operation, label) {
 
 const ADAPTER_INSTANCES = new WeakSet();
 
+const NO_EXTRA_ARGS = Object.freeze([]);
+const F64_SCRATCH = new DataView(new ArrayBuffer(8));
+function readF64Bits(lo, hi) {
+  F64_SCRATCH.setUint32(0, lo, true);
+  F64_SCRATCH.setUint32(4, hi, true);
+  return F64_SCRATCH.getFloat64(0, true);
+}
+const EMPTY_OPTIONS = Object.freeze({});
+const SAFE_AREA_ENTRIES = Object.freeze([
+  Object.freeze(['safeAreaInsetTop', 0]), Object.freeze(['safe-area-inset-top', 0]),
+  Object.freeze(['safeAreaInsetRight', 1]), Object.freeze(['safe-area-inset-right', 1]),
+  Object.freeze(['safeAreaInsetBottom', 2]), Object.freeze(['safe-area-inset-bottom', 2]),
+  Object.freeze(['safeAreaInsetLeft', 3]), Object.freeze(['safe-area-inset-left', 3]),
+]);
+const SAFE_AREA_SIDES = Object.freeze([
+  Object.freeze(['top', 0]), Object.freeze(['right', 1]),
+  Object.freeze(['bottom', 2]), Object.freeze(['left', 3]),
+]);
+const SAFE_AREA_NESTED_KEYS = Object.freeze(['safeAreaInsets', 'safeArea']);
+const ANIM_DIRECTION_CODES = Object.freeze({ normal: 1, reverse: 2, alternate: 3, 'alternate-reverse': 4 });
+const ANIM_FILL_CODES = Object.freeze({ none: 1, forwards: 2, backwards: 3, both: 4 });
+const CLIP_POSITION_KEYWORD_CODES = Object.freeze({
+  left: 1, right: 2, top: 3, bottom: 4, center: 5,
+  'closest-side': 6, 'farthest-side': 7, 'closest-corner': 8, 'farthest-corner': 9,
+});
+const SAMPLE_PHASES = Object.freeze([null, 'before', 'active', 'after']);
+const CONTENT_KINDS = Object.freeze([null, 'string', 'none', 'normal', 'unsupported']);
+
 function makeValueCoreAdapter(exportsObj, memory, fns) {
-  function callU32(name, args, operation) {
-    let raw;
-    try {
-      raw = fns[name].apply(exportsObj, args);
-    } catch (error) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${name}() threw: ${errorText(error)}`,
-        VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
-        { operation, exportName: name, cause: error },
-      );
+  const fnEnsure = fns.air_style_input_ensure;
+  const fnInputPtr = fns.air_style_input_ptr;
+  const fnErrorCode = fns.air_style_value_error_code;
+  const fnResultCount = fns.air_style_value_result_count;
+  const fnResultStride = fns.air_style_value_result_stride;
+  const fnResultPtr = fns.air_style_value_result_ptr;
+  const fnTextPtr = fns.air_style_value_text_ptr;
+  const fnTextLen = fns.air_style_value_text_len;
+  const fnParseLength = fns.air_style_value_parse_length;
+  const fnParseColor = fns.air_style_value_parse_color;
+  const fnParseFilter = fns.air_style_value_parse_filter;
+  const fnParseTransform = fns.air_style_value_parse_transform;
+  let cachedDvBuffer = null;
+  let cachedDvPtr = -1;
+  let cachedDvLength = -1;
+  let cachedDv = null;
+
+  function recordView(envelope, byteLength) {
+    const buffer = envelope.buffer;
+    const ptr = envelope.ptr;
+    if (buffer !== cachedDvBuffer || ptr !== cachedDvPtr || byteLength !== cachedDvLength) {
+      cachedDv = new DataView(buffer, ptr, byteLength);
+      cachedDvBuffer = buffer;
+      cachedDvPtr = ptr;
+      cachedDvLength = byteLength;
     }
+    return cachedDv;
+  }
+
+  function checkU32Result(raw, name, operation) {
     if (typeof raw !== 'number' || !Number.isInteger(raw)) {
       throw structuralError(operation, `${name} returned a non-integer value`, {
         exportName: name,
@@ -983,6 +1049,72 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       });
     }
     return raw >>> 0;
+  }
+
+  function callBase0(fn, name, operation) {
+    let raw;
+    try {
+      raw = fn.call(exportsObj);
+    } catch (error) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${name}() threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+        { operation, exportName: name, cause: error },
+      );
+    }
+    return checkU32Result(raw, name, operation);
+  }
+
+  function callBaseArgs(fn, name, operation, argCount, a1, b1, c1, d1, e1, f1, g1, h1, i1, j1) {
+    let raw;
+    try {
+      switch (argCount) {
+        case 1: raw = fn.call(exportsObj, a1); break;
+        case 2: raw = fn.call(exportsObj, a1, b1); break;
+        case 6: raw = fn.call(exportsObj, a1, b1, c1, d1, e1, f1); break;
+        case 7: raw = fn.call(exportsObj, a1, b1, c1, d1, e1, f1, g1); break;
+        case 10: raw = fn.call(exportsObj, a1, b1, c1, d1, e1, f1, g1, h1, i1, j1); break;
+        default: raw = fn.call(exportsObj, a1); break;
+      }
+    } catch (error) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${name}() threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+        { operation, exportName: name, cause: error },
+      );
+    }
+    return checkU32Result(raw, name, operation);
+  }
+
+  function callExtDirect(fn, name, a0, a1, extraArgs, operation) {
+    let raw;
+    try {
+      switch (extraArgs.length) {
+        case 0: raw = fn.call(exportsObj, a0, a1); break;
+        case 1: raw = fn.call(exportsObj, a0, a1, extraArgs[0]); break;
+        case 3: raw = fn.call(exportsObj, a0, a1, extraArgs[0], extraArgs[1], extraArgs[2]); break;
+        case 4: raw = fn.call(exportsObj, a0, a1, extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3]); break;
+        case 5: raw = fn.call(exportsObj, a0, a1, extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3], extraArgs[4]); break;
+        case 6: raw = fn.call(exportsObj, a0, a1, extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3], extraArgs[4], extraArgs[5]); break;
+        case 9: raw = fn.call(exportsObj, a0, a1,
+          extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3], extraArgs[4],
+          extraArgs[5], extraArgs[6], extraArgs[7], extraArgs[8]); break;
+        case 10: raw = fn.call(exportsObj, a0, a1,
+          extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3], extraArgs[4],
+          extraArgs[5], extraArgs[6], extraArgs[7], extraArgs[8], extraArgs[9]); break;
+        case 12: raw = fn.call(exportsObj, a0, a1,
+          extraArgs[0], extraArgs[1], extraArgs[2], extraArgs[3], extraArgs[4], extraArgs[5],
+          extraArgs[6], extraArgs[7], extraArgs[8], extraArgs[9], extraArgs[10], extraArgs[11]); break;
+        default: raw = fn.apply(exportsObj, [a0, a1, ...extraArgs]); break;
+      }
+    } catch (error) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${name}() threw: ${errorText(error)}`,
+        VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+        { operation, exportName: name, cause: error },
+      );
+    }
+    return checkU32Result(raw, name, operation);
   }
 
   function bufferNow() {
@@ -997,7 +1129,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function stageInput(encoded, operation) {
     const length = encoded.length;
     if (length === 0) return { ptr: 0, len: 0 };
-    const ptr = callU32('air_style_input_ensure', [length], operation);
+    const ptr = callBaseArgs(fnEnsure, 'air_style_input_ensure', operation, 1, length);
     if (ptr === 0) {
       throw new ValueCoreAdapterError(
         `value core adapter: ${operation} air_style_input_ensure(${length}) returned pointer 0 (staging failed closed)`,
@@ -1012,7 +1144,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         { operation, ptr, length },
       );
     }
-    const inputPtr = callU32('air_style_input_ptr', [], operation);
+    const inputPtr = callBase0(fnInputPtr, 'air_style_input_ptr', operation);
     if (inputPtr !== ptr) {
       throw structuralError(operation, 'air_style_input_ptr disagrees with air_style_input_ensure', {
         ptr,
@@ -1043,7 +1175,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   /** Cross-check the kernel error slot against the returned status. */
   function verifyErrorSlot(status, operation) {
-    const errorCode = callU32('air_style_value_error_code', [], operation);
+    const errorCode = callBase0(fnErrorCode, 'air_style_value_error_code', operation);
     if (errorCode !== status) {
       throw structuralError(operation, 'air_style_value_error_code disagrees with the parse status', {
         status,
@@ -1058,9 +1190,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
    * for single-record parsers or `'many'` for the filter chain.
    */
   function readEnvelope(expectedStride, countMode, operation) {
-    const count = callU32('air_style_value_result_count', [], operation);
-    const stride = callU32('air_style_value_result_stride', [], operation);
-    const ptr = callU32('air_style_value_result_ptr', [], operation);
+    const count = callBase0(fnResultCount, 'air_style_value_result_count', operation);
+    const stride = callBase0(fnResultStride, 'air_style_value_result_stride', operation);
+    const ptr = callBase0(fnResultPtr, 'air_style_value_result_ptr', operation);
     if (countMode === 'one' && count !== 1) {
       throw structuralError(operation, `expected exactly 1 record, kernel reported ${count}`, { actual: count });
     }
@@ -1101,8 +1233,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         );
       }
     }
-    const textPtr = callU32('air_style_value_text_ptr', [], operation);
-    const textLen = callU32('air_style_value_text_len', [], operation);
+    const textPtr = callBase0(fnTextPtr, 'air_style_value_text_ptr', operation);
+    const textLen = callBase0(fnTextLen, 'air_style_value_text_len', operation);
     let textBytes = null;
     if (textLen > 0) {
       if (textPtr === 0) {
@@ -1146,7 +1278,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeLength(operation) {
     const envelope = readEnvelope(VALUE_CORE_STRIDE.length, 'one', operation);
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_STRIDE.length);
+    const view = recordView(envelope, VALUE_CORE_STRIDE.length);
     const unitCode = view.getUint32(0, true);
     const value = view.getFloat32(4, true);
     const exprOff = view.getUint32(8, true);
@@ -1179,7 +1311,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeColor(operation) {
     const envelope = readEnvelope(VALUE_CORE_STRIDE.color, 'one', operation);
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_STRIDE.color);
+    const view = recordView(envelope, VALUE_CORE_STRIDE.color);
     const r = view.getFloat32(0, true);
     const g = view.getFloat32(4, true);
     const b = view.getFloat32(8, true);
@@ -1193,7 +1325,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function decodeFilterList(operation) {
     const envelope = readEnvelope(VALUE_CORE_STRIDE.filter, 'many', operation);
     if (envelope.count === 0) return [];
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_STRIDE.filter);
+    const view = recordView(envelope, envelope.count * VALUE_CORE_STRIDE.filter);
     const steps = [];
     for (let i = 0; i < envelope.count; i += 1) {
       const base = i * VALUE_CORE_STRIDE.filter;
@@ -1256,7 +1388,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeTransform(operation) {
     const envelope = readEnvelope(VALUE_CORE_STRIDE.transform, 'one', operation);
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_STRIDE.transform);
+    const view = recordView(envelope, VALUE_CORE_STRIDE.transform);
     const words = new Array(10);
     for (let i = 0; i < 10; i += 1) {
       const n = view.getFloat32(i * 4, true);
@@ -1289,10 +1421,26 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     return { matrix, pctW, pctH };
   }
 
+  function decodeEvaluateCalc(envelope, operation) {
+    const rec = decodeF64Record(envelope, operation, 'evaluate_calc');
+    if (rec.flags !== 0 && rec.flags !== 1) {
+      throw structuralError(operation, 'evaluate_calc flags contain unknown bits', { flags: rec.flags });
+    }
+    return { value: rec.value, unit: rec.flags === 1 ? 'px' : 'number' };
+  }
+
+  function decodeF64Value(envelope, operation) {
+    return decodeF64Record(envelope, operation, 'resolve_length').value;
+  }
+
+  function decodeEvaluateTimingValue(envelope, operation) {
+    return decodeF64Record(envelope, operation, 'evaluate_timing_function').value;
+  }
+
   function runLength(text, operation) {
     const encoded = encodeUtf8(text);
     const span = stageInput(encoded, operation);
-    const status = callU32('air_style_value_parse_length', [span.ptr, span.len], operation);
+    const status = callBaseArgs(fnParseLength, 'air_style_value_parse_length', operation, 2, span.ptr, span.len);
     verifyErrorSlot(status, operation);
     if (status === 0) return { status, value: decodeLength(operation) };
     if (status === 1 || status === 2) return { status, value: null };
@@ -1307,11 +1455,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const g = current ? current.g : 0;
     const b = current ? current.b : 0;
     const a = current ? current.a : 0;
-    const status = callU32(
-      'air_style_value_parse_color',
-      [span.ptr, span.len, hasCurrent, r, g, b, a],
-      operation,
-    );
+    const status = callBaseArgs(fnParseColor, 'air_style_value_parse_color', operation, 7, span.ptr, span.len, hasCurrent, r, g, b, a);
     verifyErrorSlot(status, operation);
     if (status === 0) return { status, value: decodeColor(operation) };
     if (status === 1 || status === 2) return { status, value: null };
@@ -1322,21 +1466,10 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const encoded = encodeUtf8(text);
     const tail = encodeValueInputTail(ctx.safeArea, ctx.chAdvance);
     const span = stageInput(tail === null ? encoded : concatBytes([encoded, tail]), operation);
-    const status = callU32(
-      'air_style_value_parse_filter',
-      [
-        span.ptr,
-        span.len,
-        current.r,
-        current.g,
-        current.b,
-        current.a,
-        ctx.parentFontSize,
-        ctx.rootFontSize,
-        ctx.viewportWidth,
-        ctx.viewportHeight,
-      ],
-      operation,
+    const status = callBaseArgs(
+      fnParseFilter, 'air_style_value_parse_filter', operation, 10,
+      span.ptr, span.len, current.r, current.g, current.b, current.a,
+      ctx.parentFontSize, ctx.rootFontSize, ctx.viewportWidth, ctx.viewportHeight,
     );
     verifyErrorSlot(status, operation);
     if (status === 0) return { status, value: decodeFilterList(operation) };
@@ -1347,17 +1480,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function runTransform(text, ctx, operation) {
     const encoded = encodeUtf8(text);
     const span = stageInput(encoded, operation);
-    const status = callU32(
-      'air_style_value_parse_transform',
-      [
-        span.ptr,
-        span.len,
-        ctx.parentFontSize,
-        ctx.rootFontSize,
-        ctx.viewportWidth,
-        ctx.viewportHeight,
-      ],
-      operation,
+    const status = callBaseArgs(
+      fnParseTransform, 'air_style_value_parse_transform', operation, 6,
+      span.ptr, span.len, ctx.parentFontSize, ctx.rootFontSize, ctx.viewportWidth, ctx.viewportHeight,
     );
     verifyErrorSlot(status, operation);
     if (status === 0) return { status, value: decodeTransform(operation) };
@@ -1481,41 +1606,41 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     };
   }
 
+  function readSafeInset(safe, obj, key, index, operation, label, suffix) {
+    const got = readProp(obj, key);
+    if (!got.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label}${suffix}.${key} getter threw: ${errorText(got.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'safearea-getter', cause: got.error },
+      );
+    }
+    if (got.value === undefined || got.value === null) return;
+    if (typeof got.value !== 'number' || !Number.isFinite(got.value)
+      || !Number.isFinite(Math.fround(got.value))) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label}${suffix}.${key} must be a finite number`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'safearea-type' },
+      );
+    }
+    safe[index] = got.value;
+  }
+
   function readSafeAreaFrom(target, operation, label) {
     const safe = [0, 0, 0, 0];
-    const safeIndex = {
-      safeAreaInsetTop: 0, 'safe-area-inset-top': 0,
-      safeAreaInsetRight: 1, 'safe-area-inset-right': 1,
-      safeAreaInsetBottom: 2, 'safe-area-inset-bottom': 2,
-      safeAreaInsetLeft: 3, 'safe-area-inset-left': 3,
-    };
-    const readSafeInset = (obj, key, index, where) => {
-      const got = readProp(obj, key);
-      if (!got.ok) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} ${where}.${key} getter threw: ${errorText(got.error)}`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'safearea-getter', cause: got.error },
-        );
-      }
-      if (got.value === undefined || got.value === null) return;
-      if (typeof got.value !== 'number' || !Number.isFinite(got.value)
-        || !Number.isFinite(Math.fround(got.value))) {
-        throw new ValueCoreAdapterError(
-          `value core adapter: ${operation} ${where}.${key} must be a finite number`,
-          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-          { operation, reason: 'safearea-type' },
-        );
-      }
-      safe[index] = got.value;
-    };
-    for (const [key, index] of Object.entries(safeIndex)) readSafeInset(target, key, index, label);
+    for (let i = 0; i < SAFE_AREA_ENTRIES.length; i += 1) {
+      const entry = SAFE_AREA_ENTRIES[i];
+      readSafeInset(safe, target, entry[0], entry[1], operation, label, '');
+    }
     const vpRaw = readProp(target, 'viewport');
     if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
-      for (const [key, index] of Object.entries(safeIndex)) {
-        readSafeInset(vpRaw.value, key, index, `${label}.viewport`);
+      for (let i = 0; i < SAFE_AREA_ENTRIES.length; i += 1) {
+        const entry = SAFE_AREA_ENTRIES[i];
+        readSafeInset(safe, vpRaw.value, entry[0], entry[1], operation, label, '.viewport');
       }
-      for (const nested of ['safeAreaInsets', 'safeArea']) {
+      for (let n = 0; n < SAFE_AREA_NESTED_KEYS.length; n += 1) {
+        const nested = SAFE_AREA_NESTED_KEYS[n];
         const got = readProp(vpRaw.value, nested);
         if (!got.ok || got.value === undefined || got.value === null) continue;
         if (typeof got.value !== 'object' || Array.isArray(got.value)) {
@@ -1525,12 +1650,16 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
             { operation, reason: 'safearea-type' },
           );
         }
-        const sides = [['top', 0], ['right', 1], ['bottom', 2], ['left', 3]];
-        for (const [side, index] of sides) {
-          readSafeInset(got.value, side, index, `${label}.viewport.${nested}`);
+        const suffix = nested === 'safeAreaInsets'
+          ? '.viewport.safeAreaInsets'
+          : '.viewport.safeArea';
+        for (let i = 0; i < SAFE_AREA_SIDES.length; i += 1) {
+          const sideEntry = SAFE_AREA_SIDES[i];
+          readSafeInset(safe, got.value, sideEntry[0], sideEntry[1], operation, label, suffix);
         }
-        for (const [key, index] of Object.entries(safeIndex)) {
-          readSafeInset(got.value, key, index, `${label}.viewport.${nested}`);
+        for (let i = 0; i < SAFE_AREA_ENTRIES.length; i += 1) {
+          const entry = SAFE_AREA_ENTRIES[i];
+          readSafeInset(safe, got.value, entry[0], entry[1], operation, label, suffix);
         }
       }
     }
@@ -1593,27 +1722,6 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     return res.value;
   }
 
-  function callExtU32(name, args, operation) {
-    const fn = extFunction(name, operation);
-    let raw;
-    try {
-      raw = fn.apply(exportsObj, args);
-    } catch (error) {
-      throw new ValueCoreAdapterError(
-        `value core adapter: ${name}() threw: ${errorText(error)}`,
-        VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
-        { operation, exportName: name, cause: error },
-      );
-    }
-    if (typeof raw !== 'number' || !Number.isInteger(raw)) {
-      throw structuralError(operation, `${name} returned a non-integer value`, {
-        exportName: name,
-        actual: raw,
-      });
-    }
-    return raw >>> 0;
-  }
-
   /**
    * Read the result envelope for the values-parse-ext record layouts (same
    * shared result/text buffers as the base methods; copies all bytes out of
@@ -1622,9 +1730,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
    * (0..maxCount records).
    */
   function readExtEnvelope(expectedStride, mode, maxCount, operation) {
-    const count = callU32('air_style_value_result_count', [], operation);
-    const stride = callU32('air_style_value_result_stride', [], operation);
-    const ptr = callU32('air_style_value_result_ptr', [], operation);
+    const count = callBase0(fnResultCount, 'air_style_value_result_count', operation);
+    const stride = callBase0(fnResultStride, 'air_style_value_result_stride', operation);
+    const ptr = callBase0(fnResultPtr, 'air_style_value_result_ptr', operation);
     if (mode === 'one' && count !== 1) {
       throw structuralError(operation, `expected exactly 1 record, kernel reported ${count}`, { actual: count });
     }
@@ -1680,8 +1788,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         );
       }
     }
-    const textPtr = callU32('air_style_value_text_ptr', [], operation);
-    const textLen = callU32('air_style_value_text_len', [], operation);
+    const textPtr = callBase0(fnTextPtr, 'air_style_value_text_ptr', operation);
+    const textLen = callBase0(fnTextLen, 'air_style_value_text_len', operation);
     let textBytes = null;
     if (textLen > 0) {
       if (textPtr === 0) {
@@ -1957,7 +2065,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     extFunction(exportName, operation);
     const encoded = encodeUtf8(text);
     const span = stageInput(encoded, operation);
-    const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
+    const fn = extFunction(exportName, operation);
+    const status = callExtDirect(fn, exportName, span.ptr, span.len, extraArgs, operation);
     verifyErrorSlot(status, operation);
     if (status === 0) {
       const envelope = readExtEnvelope(expectedStride, countMode, maxCount, operation);
@@ -1972,7 +2081,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function decodeShadowList(envelope, operation) {
     if (envelope.count === 0) return [];
     const stride = VALUE_CORE_EXT_STRIDE.shadowList;
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * stride);
+    const view = recordView(envelope, envelope.count * stride);
     const layers = new Array(envelope.count);
     for (let i = 0; i < envelope.count; i += 1) {
       const base = i * stride;
@@ -2053,7 +2162,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   // -- font style --
 
   function decodeFontStyle(envelope, operation) {
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.fontStyle);
+    const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.fontStyle);
     const kind = view.getUint32(0, true);
     const hasAngle = view.getUint32(4, true);
     const angle = view.getFloat32(8, true);
@@ -2091,7 +2200,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_font_style',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.fontStyle,
@@ -2155,7 +2264,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeGradient(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.gradient;
-    const view = new DataView(envelope.buffer, envelope.ptr, stride);
+    const view = recordView(envelope, stride);
     const word = (i) => view.getUint32(i * 4, true);
     const kind = word(0);
     const type = VALUE_CORE_EXT_GRADIENT_TYPES[kind];
@@ -2335,7 +2444,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeObjectPosition(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.position;
-    const view = new DataView(envelope.buffer, envelope.ptr, stride);
+    const view = recordView(envelope, stride);
     const x = decodePositionAxis(view, 0, envelope, operation, 'object-position x');
     const y = decodePositionAxis(view, 6, envelope, operation, 'object-position y');
     const canonical = `${x.text} ${y.text}`;
@@ -2348,7 +2457,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeBackgroundPosition(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.position;
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * stride);
+    const view = recordView(envelope, envelope.count * stride);
     const layers = new Array(envelope.count);
     for (let i = 0; i < envelope.count; i += 1) {
       const base = i * 12;
@@ -2371,7 +2480,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_object_position',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.position,
@@ -2388,7 +2497,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_background_position',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       VALUE_CORE_EXT_MAX_LAYERS,
       VALUE_CORE_EXT_STRIDE.position,
@@ -2444,7 +2553,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeBackgroundSize(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.backgroundSize;
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * stride);
+    const view = recordView(envelope, envelope.count * stride);
     const word = (i) => view.getUint32(i * 4, true);
     const layers = new Array(envelope.count);
     for (let i = 0; i < envelope.count; i += 1) {
@@ -2500,7 +2609,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_background_size',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       VALUE_CORE_EXT_MAX_LAYERS,
       VALUE_CORE_EXT_STRIDE.backgroundSize,
@@ -2567,7 +2676,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeClipPath(envelope, operation) {
     const stride = envelope.stride;
-    const view = new DataView(envelope.buffer, envelope.ptr, stride);
+    const view = recordView(envelope, stride);
     const word = (i) => view.getUint32(i * 4, true);
     const shapeKind = word(0);
     const refBoxCode = word(1);
@@ -2688,7 +2797,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_clip_path',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       null,
@@ -2765,7 +2874,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeAnimationShorthand(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.animation;
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * stride);
+    const view = recordView(envelope, envelope.count * stride);
     const word = (i) => view.getUint32(i * 4, true);
     const records = new Array(envelope.count);
     for (let i = 0; i < envelope.count; i += 1) {
@@ -2831,7 +2940,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   function decodeTransitionShorthand(envelope, operation) {
     const stride = VALUE_CORE_EXT_STRIDE.transition;
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * stride);
+    const view = recordView(envelope, envelope.count * stride);
     const word = (i) => view.getUint32(i * 4, true);
     const records = new Array(envelope.count);
     for (let i = 0; i < envelope.count; i += 1) {
@@ -2862,7 +2971,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_animation_shorthand',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       VALUE_CORE_EXT_MAX_LAYERS,
       VALUE_CORE_EXT_STRIDE.animation,
@@ -2879,7 +2988,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtParse(
       'air_style_value_parse_transition_shorthand',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       VALUE_CORE_EXT_MAX_LAYERS,
       VALUE_CORE_EXT_STRIDE.transition,
@@ -2920,7 +3029,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   /** Read a `R16_F64` record: `[flags, reserved, value f64]`. */
   function decodeF64Record(envelope, operation, label) {
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.f64);
+    const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.f64);
     const flags = view.getUint32(0, true);
     const reserved = view.getUint32(4, true);
     const value = view.getFloat64(8, true);
@@ -2937,7 +3046,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   function runExtBlob(exportName, blobBytes, extraArgs, countMode, maxCount, expectedStride, decoder, operation) {
     extFunction(exportName, operation);
     const span = stageInput(blobBytes, operation);
-    const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
+    const fn = extFunction(exportName, operation);
+    const status = callExtDirect(fn, exportName, span.ptr, span.len, extraArgs, operation);
     verifyErrorSlot(status, operation);
     if (status === 0) {
       const envelope = readExtEnvelope(expectedStride, countMode, maxCount, operation);
@@ -2951,7 +3061,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     extFunction(exportName, operation);
     const encoded = encodeUtf8(text);
     const span = stageInput(tail === null ? encoded : concatBytes([encoded, tail]), operation);
-    const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
+    const fn = extFunction(exportName, operation);
+    const status = callExtDirect(fn, exportName, span.ptr, span.len, extraArgs, operation);
     verifyErrorSlot(status, operation);
     if (status === 0) {
       const envelope = readExtEnvelope(expectedStride, countMode, maxCount, operation);
@@ -3086,13 +3197,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.f64,
-      (envelope, operation) => {
-        const rec = decodeF64Record(envelope, operation, 'evaluate_calc');
-        if (rec.flags !== 0 && rec.flags !== 1) {
-          throw structuralError(operation, 'evaluate_calc flags contain unknown bits', { flags: rec.flags });
-        }
-        return { value: rec.value, unit: rec.flags === 1 ? 'px' : 'number' };
-      },
+      decodeEvaluateCalc,
       'evaluateCalc',
       encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
     );
@@ -3165,7 +3270,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         'one',
         1,
         VALUE_CORE_EXT_STRIDE.f64,
-        (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
+        decodeF64Value,
         'resolveLength',
         encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
       );
@@ -3207,7 +3312,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.f64,
-      (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
+      decodeF64Value,
       'resolveLength',
       encodeValueInputTail(ctx.safeArea, ctx.chAdvance),
     );
@@ -3284,7 +3389,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         const off = view.getUint32(0, true);
         const len = view.getUint32(4, true);
         if (len === 0) {
@@ -3371,7 +3476,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_expand_shorthand',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'many',
       256,
       VALUE_CORE_EXT_STRIDE.str,
@@ -3379,7 +3484,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         if (envelope.count === 0) {
           throw structuralError(operation, 'expand_shorthand returned zero records');
         }
-        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.str);
         const out = {};
         for (let i = 0; i < envelope.count; i += 1) {
           const base = i * 16;
@@ -3418,7 +3523,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       1,
       VALUE_CORE_EXT_STRIDE.decomp,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.decomp);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.decomp);
         const flags = view.getUint32(0, true);
         const reserved = view.getUint32(4, true);
         const pct = view.getFloat64(8, true);
@@ -3461,7 +3566,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       VALUE_CORE_EXT_STRIDE.bgImage,
       (envelope, operation) => {
         if (envelope.count === 0) return [];
-        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.bgImage);
+        const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.bgImage);
         const word = (i) => view.getUint32(i * 4, true);
         const layers = new Array(envelope.count);
         for (let i = 0; i < envelope.count; i += 1) {
@@ -3549,12 +3654,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_parse_keyframes',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       4096,
       VALUE_CORE_EXT_STRIDE.tagged,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
+        const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
         const word = (i) => view.getUint32(i * 4, true);
         const blocks = [];
         let currentBlock = null;
@@ -3573,7 +3678,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
             }
             const lo = word(base + 1);
             const hi = word(base + 2);
-            const offset = new DataView(new Uint32Array([lo, hi]).buffer).getFloat64(0, true);
+            const offset = readF64Bits(lo, hi);
             currentFrame = { offset, declarations: {} };
             currentBlock.frames.push(currentFrame);
           } else if (tag === 3) {
@@ -3639,7 +3744,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       'at-least-one',
       VALUE_CORE_EXT_MAX_CLIP_POINTS + 1,
       VALUE_CORE_EXT_STRIDE.tagged,
-      (envelope, operation) => decodeResolvedClipPath(envelope, operation),
+      decodeResolvedClipPath,
       'resolveClipPath',
     );
     return outcome.value;
@@ -3674,12 +3779,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       );
     }
     const kind = value.type;
-    const keywordCodes = {
-      left: 1, right: 2, top: 3, bottom: 4, center: 5,
-      'closest-side': 6, 'farthest-side': 7, 'closest-corner': 8, 'farthest-corner': 9,
-    };
     if (kind === 'keyword') {
-      const code = keywordCodes[value.value];
+      const code = CLIP_POSITION_KEYWORD_CODES[value.value];
       if (code === undefined) {
         throw new ValueCoreAdapterError(
           `value core adapter: ${operation} ${label} carries unknown keyword '${String(value.value)}'`,
@@ -3832,9 +3933,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   function decodeResolvedClipPath(envelope, operation) {
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
+    const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
     const word = (i) => view.getUint32(i * 4, true);
-    const readF64At = (baseWord) => new DataView(new Uint32Array([word(baseWord), word(baseWord + 1)]).buffer).getFloat64(0, true);
+    const readF64At = (baseWord) => readF64Bits(word(baseWord), word(baseWord + 1));
     const header = word(0);
     if (header !== 1) {
       throw structuralError(operation, 'resolved clip-path stream must start with a header record', { actual: header });
@@ -3949,12 +4050,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_serialize_animation_shorthand',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'serialize_animation_shorthand result');
       },
       'serializeAnimationShorthand',
@@ -4001,12 +4102,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_serialize_transition_shorthand',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'serialize_transition_shorthand result');
       },
       'serializeTransitionShorthand',
@@ -4029,7 +4130,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.f64,
-      (envelope, operation) => decodeF64Record(envelope, operation, 'evaluate_timing_function').value,
+      decodeEvaluateTimingValue,
       'evaluateTimingFunction',
     );
     return settleOutcome(outcome, strict, 'evaluateTimingFunction');
@@ -4050,10 +4151,8 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const iterationCount = spec.iterationCount === undefined ? 1 : spec.iterationCount;
     const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
     const fillMode = spec.fillMode === undefined ? 'none' : String(spec.fillMode).toLowerCase();
-    const directionCodes = { normal: 1, reverse: 2, alternate: 3, 'alternate-reverse': 4 };
-    const fillCodes = { none: 1, forwards: 2, backwards: 3, both: 4 };
-    const dirCode = directionCodes[direction];
-    const fillCode = fillCodes[fillMode];
+    const dirCode = ANIM_DIRECTION_CODES[direction];
+    const fillCode = ANIM_FILL_CODES[fillMode];
     if (dirCode === undefined || fillCode === undefined) return null;
     if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
     let iterationKind = 0;
@@ -4084,7 +4183,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       1,
       VALUE_CORE_EXT_STRIDE.sample,
       (envelope, operation) => {
-        const sv = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.sample);
+        const sv = recordView(envelope, VALUE_CORE_EXT_STRIDE.sample);
         const flags = sv.getUint32(0, true);
         const phaseCode = sv.getUint32(4, true);
         const progressValue = sv.getFloat64(12, true);
@@ -4092,8 +4191,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
         if (flags !== 1) {
           throw structuralError(operation, 'sample record flags must be 1', { actual: flags });
         }
-        const phases = [null, 'before', 'active', 'after'];
-        const phase = phases[phaseCode];
+        const phase = SAMPLE_PHASES[phaseCode];
         if (!phase) {
           throw structuralError(operation, `unknown sample phase code ${phaseCode}`);
         }
@@ -4106,7 +4204,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
 
   // 13-15. keyword validators (R16_BOOL)
   function decodeBoolRecord(envelope, operation) {
-    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.bool);
+    const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.bool);
     const valid = view.getUint32(0, true);
     if (valid !== 0 && valid !== 1) {
       throw structuralError(operation, 'bool record valid flag must be 0 or 1', { actual: valid });
@@ -4119,7 +4217,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_is_valid_mix_blend_mode',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.bool,
@@ -4134,7 +4232,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_is_valid_isolation',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.bool,
@@ -4149,7 +4247,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_is_valid_text_decoration',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.bool,
@@ -4167,12 +4265,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_normalize_grid_line',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'normalize_grid_line result');
       },
       'normalizeGridLine',
@@ -4192,12 +4290,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_parse_alignment_keyword',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'parse_alignment_keyword result');
       },
       'parseAlignmentKeyword',
@@ -4235,7 +4333,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_parse_animation_longhands',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       256,
       VALUE_CORE_EXT_STRIDE.animation,
@@ -4260,7 +4358,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtBlob(
       'air_style_value_parse_transition_longhands',
       blob,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       256,
       VALUE_CORE_EXT_STRIDE.transition,
@@ -4278,12 +4376,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_parse_flex_basis',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.flexBasis,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.flexBasis);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.flexBasis);
         const kind = view.getUint32(0, true);
         const unitCode = view.getUint32(4, true);
         const value = view.getFloat64(8, true);
@@ -4318,12 +4416,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_parse_font_variant_numeric',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       32,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.str);
         const tokens = new Array(envelope.count);
         for (let i = 0; i < envelope.count; i += 1) {
           const base = i * 16;
@@ -4344,16 +4442,15 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_parse_css_content',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'at-least-one',
       256,
       VALUE_CORE_EXT_STRIDE.content,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.content);
+        const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.content);
         const word = (i) => view.getUint32(i * 4, true);
         const kindCode = word(0);
-        const kinds = [null, 'string', 'none', 'normal', 'unsupported'];
-        const kind = kinds[kindCode];
+        const kind = CONTENT_KINDS[kindCode];
         if (!kind) throw structuralError(operation, `unknown content kind code ${kindCode}`);
         const raw = readTextSlice(envelope, word(1), word(2), operation, 'content raw');
         const textOff = word(3);
@@ -4382,12 +4479,12 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     const outcome = runExtText(
       'air_style_value_parse_grid_auto_flow',
       text,
-      [],
+      NO_EXTRA_ARGS,
       'one',
       1,
       VALUE_CORE_EXT_STRIDE.str,
       (envelope, operation) => {
-        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const view = recordView(envelope, VALUE_CORE_EXT_STRIDE.str);
         return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'parse_grid_auto_flow result');
       },
       'parseGridAutoFlow',
@@ -4409,16 +4506,16 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       'many',
       1024,
       VALUE_CORE_EXT_STRIDE.gridTrack,
-      (envelope, operation) => decodeGridTrackList(envelope, operation),
+      decodeGridTrackList,
       'parseGridTrackList',
     );
     return settleOutcome(outcome, strict, 'parseGridTrackList');
   }
 
   function decodeGridTrackList(envelope, operation) {
-    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.gridTrack);
+    const view = recordView(envelope, envelope.count * VALUE_CORE_EXT_STRIDE.gridTrack);
     const word = (i) => view.getUint32(i * 4, true);
-    const f64At = (base) => new DataView(new Uint32Array([word(base), word(base + 1)]).buffer).getFloat64(0, true);
+    const f64At = (base) => readF64Bits(word(base), word(base + 1));
     const parseAt = (index) => {
       const base = index * 8;
       const kind = word(base);
