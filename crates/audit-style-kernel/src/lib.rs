@@ -43,9 +43,11 @@ pub mod values;
 
 use apr1::{decode_apr1, Apr1Error};
 use cascade::{
-    header_key, node_fingerprints, resolve_all_full, resolve_dirty_with_cache,
-    rule_table_has_attr_selector, stable_parent_fingerprints, ResolveCache, ResolveOutput,
+    header_key, node_fingerprints, resolve_all_full_with_index,
+    resolve_dirty_with_cache_with_index, rule_table_has_attr_selector,
+    stable_parent_fingerprints, ResolveCache, ResolveOutput,
 };
+use selector::SelectorIndex;
 use side_tables::SideTables;
 use tree::{decode_tree, Tree};
 
@@ -63,6 +65,8 @@ pub struct KernelSession {
     /// dirty-subset path; validated against the tree header and per-node
     /// input fingerprints on every use and cleared on rule registration.
     dirty_cache: Option<ResolveCache>,
+    rules_epoch: u64,
+    cached_selector_index: Option<(u64, SelectorIndex)>,
     /// Non-canonical UST1 v1 side-table stream stored as little-endian `u32`
     /// words so the backing allocation is 4-byte aligned for the `STYLE_UST1`
     /// handoff segment (`air_style_side_bytes_ptr/len` still expose
@@ -142,10 +146,32 @@ fn words_from_le_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
     Some(words)
 }
 
+fn cached_selector_index_for<'a>(
+    slot: &'a mut Option<(u64, SelectorIndex)>,
+    rules_epoch: u64,
+    table: &apr1::RuleTable,
+) -> &'a SelectorIndex {
+    if slot
+        .as_ref()
+        .map(|(epoch, _)| *epoch != rules_epoch)
+        .unwrap_or(true)
+    {
+        let index = SelectorIndex::build(table);
+        *slot = Some((rules_epoch, index));
+    }
+    &slot.as_ref().unwrap().1
+}
+
 impl KernelSession {
+    fn bump_rules_epoch(&mut self) {
+        self.rules_epoch = self.rules_epoch.wrapping_add(1);
+        self.cached_selector_index = None;
+    }
+
     pub fn register_rules(&mut self, bytes: &[u8]) -> Result<(), Apr1Error> {
         let table = decode_apr1(bytes)?;
         self.rules = Some(table);
+        self.bump_rules_epoch();
         self.dirty_cache = None;
         self.pending_dirty = None;
         Ok(())
@@ -175,15 +201,20 @@ impl KernelSession {
             Some(t) => t,
             None => return STATUS_TREE_NOT_SET,
         };
+        let index = cached_selector_index_for(
+            &mut self.cached_selector_index,
+            self.rules_epoch,
+            table,
+        );
         let mut incremental = None;
         if let Some(dirty) = hint.as_deref() {
             if let Some(cache) = self.dirty_cache.take() {
-                incremental = resolve_dirty_with_cache(table, tree, cache, dirty);
+                incremental = resolve_dirty_with_cache_with_index(table, tree, cache, dirty, index);
             }
         }
         let (out, matched_per_node, entries) = match incremental {
             Some(triple) => triple,
-            None => resolve_all_full(table, tree),
+            None => resolve_all_full_with_index(table, tree, index),
         };
         let side_bytes = match ust1::encode_side_tables_ust1(&out.side_tables) {
             Ok(bytes) => bytes,
@@ -1415,5 +1446,81 @@ mod dirty_subset_tests {
             entries: e2,
         };
         assert!(resolve_dirty_with_cache(&table, &tree_inh, cache2, &[1]).is_none());
+    }
+
+    fn cached_index_identity(session: &KernelSession) -> Option<(u64, usize)> {
+        session
+            .cached_selector_index
+            .as_ref()
+            .map(|(epoch, idx)| (*epoch, idx as *const SelectorIndex as usize))
+    }
+
+    #[test]
+    fn selector_index_cache_reuses_same_epoch_and_refreshes_on_rule_reregistration() {
+        let r1 = table_of(&[
+            class_rule("parent", "color", "#010203", 0.0),
+            class_rule("child", "font-size", "12px", 1.0),
+        ]);
+        let r2 = table_of(&[
+            class_rule("parent", "color", "#a0b0c0", 0.0),
+            class_rule("child", "color", "#ff0000", 1.0),
+            class_rule("alt", "background-color", "#00ff00", 2.0),
+        ]);
+        let tree_v1 = build_tree("parent", "SPAN", "child");
+        let tree_v2 = margin_tree(&[
+            (0, "DIV", "parent", vec![("margin-top", "19px", false), ("color", "#112233", false)]),
+            (1, "SPAN", "child", vec![]),
+        ]);
+
+        let mut session = KernelSession::default();
+        session.register_rules(&r1).expect("register R1");
+        assert_eq!(session.rules_epoch, 1);
+        assert!(session.cached_selector_index.is_none());
+        session.set_tree(&tree_v1).expect("set tree1");
+        assert_eq!(session.resolve(), STATUS_OK);
+        let first = cached_index_identity(&session).expect("index cached after first resolve");
+        assert_eq!(first.0, session.rules_epoch);
+
+        // Second resolve on same session with dirty hint must reuse cached SelectorIndex.
+        session.set_tree(&tree_v2).expect("set tree2");
+        assert_eq!(session.resolve_with_hint(Some(vec![1])), STATUS_OK);
+        assert_eq!(cached_index_identity(&session), Some(first));
+        assert_eq!(session.rules_epoch, 1);
+
+        let mut fresh_r1 = KernelSession::default();
+        fresh_r1.register_rules(&r1).expect("fresh R1");
+        fresh_r1.set_tree(&tree_v2).expect("fresh tree2");
+        assert_eq!(fresh_r1.resolve(), STATUS_OK);
+        assert_eq!(session.records(), fresh_r1.records());
+        assert_eq!(session.errors(), fresh_r1.errors());
+        assert_eq!(session.side_bytes_le(), fresh_r1.side_bytes_le());
+
+        // Hot swap R1 -> R2 on same session: epoch bumps, stale cache dropped, no R1 leakage.
+        session.register_rules(&r2).expect("register R2");
+        assert_eq!(session.rules_epoch, 2);
+        assert_eq!(cached_index_identity(&session), None);
+        assert_eq!(session.resolve_with_hint(Some(vec![1])), STATUS_OK);
+        let second = cached_index_identity(&session).expect("index cached after R2");
+        assert_eq!(second.0, session.rules_epoch);
+
+        let mut fresh_r2 = KernelSession::default();
+        fresh_r2.register_rules(&r2).expect("fresh R2");
+        fresh_r2.set_tree(&tree_v2).expect("fresh R2 tree2");
+        assert_eq!(fresh_r2.resolve(), STATUS_OK);
+        assert_eq!(session.records(), fresh_r2.records());
+        assert_eq!(session.errors(), fresh_r2.errors());
+        assert_eq!(session.side_bytes_le(), fresh_r2.side_bytes_le());
+        assert_ne!(session.records(), fresh_r1.records());
+
+        // Re-registering byte-identical R2 still bumps epoch and refreshes cache.
+        session.register_rules(&r2).expect("re-register identical R2");
+        assert_eq!(session.rules_epoch, 3);
+        assert_eq!(cached_index_identity(&session), None);
+        assert_eq!(session.resolve(), STATUS_OK);
+        assert_eq!(cached_index_identity(&session).map(|x| x.0), Some(3));
+
+        // Parallel session's own cache is completely independent.
+        assert_eq!(fresh_r1.rules.as_ref().unwrap().rules.len(), 2);
+        assert_eq!(session.rules.as_ref().unwrap().rules.len(), 3);
     }
 }
