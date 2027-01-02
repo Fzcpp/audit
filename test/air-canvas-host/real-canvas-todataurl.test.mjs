@@ -93,7 +93,7 @@ test('M559 env with both realDocument and OffscreenCanvas prefers the real canva
   assert.equal(backend.getStats().toDataURLFallbackEncodes, 0, 'synchronous encode on the primary backing');
 });
 
-test('M559 preferOffscreen:true restores OffscreenCanvas-first factory and toDataURL keeps the structured unsupported error without a real factory', () => {
+test('M559 preferOffscreen:true uses OffscreenCanvas-first factory and toDataURL fails closed TO_DATA_URL_UNSUPPORTED without pixel-copy fallback', () => {
   const fakeDoc = makeFakeDocument();
   class FakeOffscreen {
     constructor(w, h) {
@@ -118,11 +118,12 @@ test('M559 preferOffscreen:true restores OffscreenCanvas-first factory and toDat
   assert.ok(ctx);
   assert.equal(instances.length, 1, 'OffscreenCanvas used first under preferOffscreen');
 
-  // The env still exposes a document factory, so toDataURL falls back to a copied
-  // real backing instead of throwing.
-  const url = backend.toDataURL(el, 'image/png');
-  assert.match(url, /^data:image\/png;base64,/);
-  assert.equal(backend.getStats().toDataURLFallbackEncodes, 1);
+  assert.throws(
+    () => backend.toDataURL(el, 'image/png'),
+    (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED && /OffscreenCanvas/.test(err.message),
+  );
+  assert.equal(fakeDoc.created.length, 0, 'no real encode backing minted as fallback');
+  assert.equal(backend.getStats().toDataURLFallbackEncodes, 0);
 });
 
 test('M559 OffscreenCanvas-only env without any real factory still throws TO_DATA_URL_UNSUPPORTED', () => {
@@ -140,7 +141,7 @@ test('M559 OffscreenCanvas-only env without any real factory still throws TO_DAT
   );
 });
 
-test('M559 toDataURL copies an OffscreenCanvas drawing into a real backing via getImageData/putImageData when env has a document', () => {
+test('M559 OffscreenCanvas drawing with env document fails closed TO_DATA_URL_UNSUPPORTED (no getImageData/putImageData re-encode)', () => {
   const offscreen = makeOffscreenCanvasLike(64, 64);
   const fakeDoc = makeFakeDocument();
   const backend = createCanvasBackend({
@@ -152,27 +153,19 @@ test('M559 toDataURL copies an OffscreenCanvas drawing into a real backing via g
   const ctx = backend.getContext(el, '2d');
   ctx.fillRect(0, 0, 5, 5);
 
-  const url1 = backend.toDataURL(el, 'image/png');
-  assert.match(url1, /^data:image\/png;base64,/);
-  assert.equal(fakeDoc.created.length, 1, 'one real encode backing minted');
-  assert.equal(fakeDoc.created[0].toDataURLCalls.length, 1);
-  assert.equal(backend.getStats().toDataURLFallbackEncodes, 1);
-
-  const url2 = backend.toDataURL(el, 'image/jpeg', 0.5);
-  assert.match(url2, /^data:image\/jpeg;base64,/);
-  assert.equal(fakeDoc.created.length, 1, 'encode backing reused across calls');
-  assert.equal(fakeDoc.created[0].toDataURLCalls.length, 2);
-  assert.equal(fakeDoc.created[0].toDataURLCalls[1].type, 'image/jpeg');
-  assert.equal(fakeDoc.created[0].toDataURLCalls[1].quality, 0.5);
-  assert.equal(backend.getStats().toDataURLFallbackEncodes, 2);
+  assert.throws(
+    () => backend.toDataURL(el, 'image/png'),
+    (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED && /OffscreenCanvas/.test(err.message),
+  );
+  assert.equal(fakeDoc.created.length, 0, 'no real encode backing minted');
+  assert.equal(backend.getStats().toDataURLFallbackEncodes, 0);
 });
 
-test('M559 toDataURL fallback uses drawImage when the source context lacks getImageData', () => {
+test('M559 OffscreenCanvas lacking getImageData fails closed TO_DATA_URL_UNSUPPORTED without drawImage fallback', () => {
   const created = [];
   class OffscreenNoReadback {
     constructor(w, h) { this.width = w; this.height = h; }
     getContext(kind) {
-      // No getImageData on purpose: the fallback must drawImage instead.
       return kind === '2d' ? { canvas: this, fillRect() {}, drawImage() {} } : null;
     }
     convertToBlob() { return Promise.resolve({}); }
@@ -187,13 +180,14 @@ test('M559 toDataURL fallback uses drawImage when the source context lacks getIm
   });
   const el = createVirtualCanvasElement({ width: 48, height: 48 });
   backend.getContext(el, '2d');
-  const url = backend.toDataURL(el, 'image/png');
-  assert.match(url, /^data:image\/png;base64,/);
-  assert.equal(created.length, 1);
-  assert.equal(created[0].contexts2d[0].ops.filter((op) => op.name === 'drawImage').length, 1);
+  assert.throws(
+    () => backend.toDataURL(el, 'image/png'),
+    (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED,
+  );
+  assert.equal(created.length, 0);
 });
 
-test('M559 explicit createHostCanvas returning OffscreenCanvas-like plus createRealCanvas option encodes via fallback', () => {
+test('M559 explicit createHostCanvas OffscreenCanvas-like plus createRealCanvas option fails closed TO_DATA_URL_UNSUPPORTED', () => {
   const offscreen = makeOffscreenCanvasLike(40, 30);
   const realCalls = [];
   const backend = createCanvasBackend({
@@ -205,9 +199,11 @@ test('M559 explicit createHostCanvas returning OffscreenCanvas-like plus createR
   });
   const el = createVirtualCanvasElement({ width: 40, height: 30 });
   backend.getContext(el, '2d');
-  const url = backend.toDataURL(el);
-  assert.match(url, /^data:image\/png;base64,/);
-  assert.deepEqual(realCalls, [{ w: 40, h: 30 }]);
+  assert.throws(
+    () => backend.toDataURL(el),
+    (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED,
+  );
+  assert.deepEqual(realCalls, []);
 });
 
 test('M559 options.documentRef provides the real backing factory for both drawing and toDataURL fallback', () => {
@@ -399,12 +395,11 @@ test('M559-R1 P2-4 preferOffscreen:true with options.offscreenCanvasCtor still p
   const ctx = backend.getContext(el, '2d');
   assert.ok(ctx);
   assert.notEqual(ctx.canvas, real[0], 'Offscreen stays first under preferOffscreen when one exists');
-  // env.createCanvas remains the real-canvas fallback factory for toDataURL encoding.
-  assert.match(backend.toDataURL(el), /^data:image\/png;base64,/);
-  assert.equal(real.length, 1);
+  assert.throws(() => backend.toDataURL(el), (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED);
+  assert.equal(real.length, 0, 'env.createCanvas is never minted as toDataURL encode fallback');
 });
 
-test('M559 resize after fallback encode resizes the reused encode backing and re-encodes at the new size', () => {
+test('M559 resize on OffscreenCanvas backing never triggers real-backing encode fallback', () => {
   const offscreen = makeOffscreenCanvasLike(64, 64);
   const fakeDoc = makeFakeDocument();
   const backend = createCanvasBackend({
@@ -413,14 +408,12 @@ test('M559 resize after fallback encode resizes the reused encode backing and re
   });
   const el = createVirtualCanvasElement({ width: 64, height: 64 });
   backend.getContext(el, '2d');
-  backend.toDataURL(el);
-  assert.equal(fakeDoc.created[0].width, 64);
+  assert.throws(() => backend.toDataURL(el), (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED);
 
   el.setAttribute('width', '128');
   el.setAttribute('height', '96');
-  // Offscreen backing itself is also synced by ensureHostCanvas on toDataURL.
-  backend.toDataURL(el);
-  assert.equal(fakeDoc.created.length, 1, 'same encode backing reused');
-  assert.equal(fakeDoc.created[0].width, 128);
-  assert.equal(fakeDoc.created[0].height, 96);
+  assert.throws(() => backend.toDataURL(el), (err) => err.code === CODES.TO_DATA_URL_UNSUPPORTED);
+  assert.equal(offscreen.width, 128);
+  assert.equal(offscreen.height, 96, 'Offscreen backing itself is synced by ensureHostCanvas on toDataURL');
+  assert.equal(fakeDoc.created.length, 0);
 });

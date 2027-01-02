@@ -157,20 +157,27 @@ test('webgl2 kind returns null when no getWebGL2 is injected and caches that res
   assert.equal(backend.getStats().webgl2Requests, 2);
 });
 
-test('webgl2 getter throwing returns null (non-strict) or structured error (strictErrors:true)', () => {
+test('webgl2 getter throwing fails closed with structured cause error regardless of strictErrors', () => {
+  const rootCause = new Error('GPU lost');
   const failingGetWebGL2 = () => {
-    throw new Error('GPU lost');
+    throw rootCause;
   };
-  const b1 = createCanvasBackend({ getWebGL2: failingGetWebGL2 });
+  const factory = createFakeHostCanvasFactory();
+  const b1 = createCanvasBackend({ getWebGL2: failingGetWebGL2, createHostCanvas: factory });
   const el1 = createVirtualCanvasElement({});
-  assert.equal(b1.getContext(el1, 'webgl2'), null);
+  assert.throws(
+    () => b1.getContext(el1, 'webgl2'),
+    (err) => err.code === CODES.WEBGL2_UNAVAILABLE && /GPU lost/.test(err.message) && err.cause === rootCause,
+  );
+  assert.equal(factory.calls.length, 0, 'no 2d factory fallback minted when webgl2 getter throws');
 
-  const b2 = createCanvasBackend({ getWebGL2: failingGetWebGL2, strictErrors: true });
+  const b2 = createCanvasBackend({ getWebGL2: failingGetWebGL2, strictErrors: true, createHostCanvas: factory });
   const el2 = createVirtualCanvasElement({});
   assert.throws(
     () => b2.getContext(el2, 'webgl2'),
-    (err) => err.code === CODES.WEBGL2_UNAVAILABLE && /GPU lost/.test(err.message),
+    (err) => err.code === CODES.WEBGL2_UNAVAILABLE && /GPU lost/.test(err.message) && err.cause === rootCause,
   );
+  assert.equal(factory.calls.length, 0);
 });
 
 test('unsupported context kinds (webgl, experimental-webgl, bitmaprenderer, 3d) return null without creating host canvas', () => {

@@ -125,7 +125,8 @@ test('M601 G8 cap rejects lazy resize paths: syncElement and toDataURL', () => {
   assert.equal(factory.created[0].width, 50, 'backing keeps the previous size');
   const stats = backend.getStats();
   assert.equal(stats.sizeSyncs, 0, 'rejected sync records no size sync');
-  assert.equal(backend.getDirtyVersion(el), v1, 'version read returns last known version, no bump, no throw');
+  assert.throws(() => backend.getDirtyVersion(el), (err) => err.code === CODES.SIZE_EXCEEDED);
+  assert.equal(backend.getStats().sizeSyncs, 0, 'rejected version read records no size sync');
   assert.throws(() => backend.toDataURL(el), (err) => err.code === CODES.SIZE_EXCEEDED);
 });
 
@@ -159,22 +160,22 @@ test('M601 G8 invalid maxCanvasSize throws INVALID_OPTIONS at creation', () => {
   assert.doesNotThrow(() => createCanvasBackend({ maxCanvasSize: undefined }));
 });
 
-// M601 R1: getDirtyVersion never throws for a failed sync-on-read.
-test('M601 R1 getDirtyVersion returns last known version when the backing setter throws', () => {
+// ADR-037: getDirtyVersion fails closed with typed SIZE_SYNC_FAILED when sync-on-read fails.
+test('M601 R1 getDirtyVersion throws typed SIZE_SYNC_FAILED when the backing setter throws', () => {
   const factory = createFakeHostCanvasFactory();
   const backend = createCanvasBackend({ createHostCanvas: factory });
   const el = createVirtualCanvasElement({ width: 100, height: 50 });
   backend.getContext(el, '2d');
-  const v1 = backend.getDirtyVersion(el);
+  backend.getDirtyVersion(el);
   const host = factory.created[0];
+  const rootCause = new Error('frozen backing');
   Object.defineProperty(host, 'width', {
     configurable: true,
     get() { return 100; },
-    set() { throw new Error('frozen backing'); },
+    set() { throw rootCause; },
   });
   el.setAttribute('width', '400');
-  assert.doesNotThrow(() => backend.getDirtyVersion(el));
-  assert.equal(backend.getDirtyVersion(el), v1, 'last known version returned, no phantom bump');
+  assert.throws(() => backend.getDirtyVersion(el), (err) => err.code === CODES.SIZE_SYNC_FAILED && err.cause === rootCause);
   assert.throws(() => backend.syncElement(el), (err) => err.code === CODES.SIZE_SYNC_FAILED);
 });
 

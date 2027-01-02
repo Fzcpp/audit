@@ -7,18 +7,13 @@
 // options.documentRef). The 2D context is cached once per element; repeated getContext calls sync
 // element width/height attributes onto the host canvas and mark it dirty when dimensions change.
 //
-// Synchronous toDataURL support (M559): an OffscreenCanvas backing has no synchronous
-// toDataURL, so factory resolution prefers a real host canvas element when the injected
-// env exposes a document-like createElement (env.realDocument / env.document /
-// env.documentRef or options.documentRef) or an explicit createRealCanvas factory; the
-// OffscreenCanvas ctor and host createCanvas remain fallbacks. When a drawing already
-// landed on an OffscreenCanvas backing without toDataURL, toDataURL() copies pixels into
-// a lazily created real backing (via getImageData / putImageData, or drawImage when
-// getImageData is absent) and encodes there instead of failing. Only when neither the
-// backing nor any real-canvas factory can encode does toDataURL throw the structured
-// TO_DATA_URL_UNSUPPORTED error. options.preferOffscreen === true restores the legacy
-// OffscreenCanvas-first ordering; options.createRealCanvas(width, height, element)
-// supplies the real-canvas factory directly.
+// Synchronous toDataURL support: an OffscreenCanvas backing has no synchronous
+// toDataURL method; factory resolution prefers a real host canvas element when the
+// injected env exposes a document-like createElement (env.realDocument / env.document /
+// env.documentRef or options.documentRef) or an explicit createRealCanvas factory.
+// When the drawing backing itself lacks synchronous toDataURL, toDataURL() fails closed
+// with the structured TO_DATA_URL_UNSUPPORTED error (no pixel-copy re-encode fallback).
+// options.preferOffscreen === true selects OffscreenCanvas-first factory ordering.
 //
 // Sizing contract (M582):
 // - Backing size always follows the element width/height attributes (or reflected
@@ -50,9 +45,9 @@
 //   per-axis cap: when set, minting/adopting/resizing beyond it throws the
 //   structured SIZE_EXCEEDED error before any allocation, leaving the previous
 //   size and dirty version untouched. Unset (default) means no cap.
-// - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
-//   backing setter returns the last known version; syncElement/getContext keep
-//   the structured SIZE_SYNC_FAILED throw.
+// - getDirtyVersion syncs on read and propagates size-sync failures with the
+//   structured SIZE_SYNC_FAILED error (no stale-version fallback), matching
+//   syncElement/getContext.
 // - Record lookups (M795, extended M860): markDirty / release / syncElement /
 //   getDirtyVersion / getHostCanvas / getContext resolve the same aliases the
 //   upload/readback paths already accepted — the record's element, its minted
@@ -81,8 +76,8 @@
 //   returns a detached { x, y, width, height } copy clipped to [0,W]x[0,H]
 //   (null when clean, 'full' when the whole canvas is dirty); consumeDirtyRects()
 //   returns that and resets the box (pass { reset: false } to peek), while
-//   resetDirtyRects() resets unconditionally. peek/consume/reset never throw
-//   when disposed (they return null / 'full' / false). A resize resets the box
+//   resetDirtyRects() resets unconditionally. peek/consume/reset
+//   return null / 'full' / false when disposed. A resize resets the box
 //   to 'full' so the next upload is always a full one, and records start 'full'
 //   until their first reset/consume. Painting with wrapContexts:false or before
 //   a wrapped 2d context exists faults 'full' (never a stale sub-rect).
@@ -105,8 +100,7 @@
 //   (M657 pins undefined roundRect on a deficient host). With enhanceContext
 //   the wrapper intercepts measureText as a host-authoritative pass-through
 //   (the host's native TextMetrics is returned verbatim — no boxes or em
-//   ratios are synthesized; a missing/throwing host method degrades to
-//   undefined), fillText/strokeText
+//   ratios are synthesized; a throwing host method propagates its typed error), fillText/strokeText
 //   maxWidth forwarded verbatim (a capable host condenses natively; no
 //   pre-scale shim is applied), getTransform/setTransform/resetTransform/
 //   save/restore/translate/rotate/scale/transform through a tracked affine
@@ -122,8 +116,8 @@
 //   a host call), and the numeric/string state
 //   props globalAlpha, lineWidth, shadowBlur, shadowOffsetX/Y with spec
 //   ignore rules plus globalCompositeOperation restricted to the spec 26
-//   values (invalid writes ignored). Hostile getters/valueOf/toString on
-//   the enhanced path degrade to NaN/'' and never throw. Host methods are
+//   values (invalid writes ignored). Throwing getters/valueOf/toString on
+//   host objects propagate typed errors. Host methods are
 //   still called with the original args (transformed deltas only for the
 //   drawImage swap) so a capable host renders identically; the intercepted
 //   readbacks are owner-independent because transform/dash state lives on
@@ -160,8 +154,8 @@
 //   (inverted layering); boot injects the real installer, which resolves
 //   virtual canvas sources via api.getHostCanvas. Without the option the
 //   backend behaves exactly as before (no wrapping, no crash). Installer
-//   failures never block context acquisition (fail-soft; counted in
-//   getStats().glSourceUnwrapInstallErrors). The `api` argument is the
+//   failures fail closed with a structured error (glSourceUnwrapInstallErrors
+//   is incremented before throwing). The `api` argument is the
 //   backend's own public api object, so getHostCanvas /
 //   getOrCreateHostCanvas are always available to the installer.
 // - WebGL2 context identity (unified routing, Phase D): every
@@ -204,9 +198,9 @@
 //   shadowBlur/shadowColor/shadowOffsetX/Y, imageSmoothingEnabled,
 //   globalCompositeOperation) plus the host-owned style/text properties
 //   fillStyle, strokeStyle, font, textAlign, textBaseline, lineCap, lineJoin,
-//   miterLimit, direction and filter (guarded reads at save time). restore()
+//   miterLimit, direction and filter. restore()
 //   pops the snapshot and writes every saved property back to the host
-//   (guarded): setTransform(matrix), setLineDash(dash), lineDashOffset,
+//   (host setter errors propagate): setTransform(matrix), setLineDash(dash), lineDashOffset,
 //   lineWidth, globalCompositeOperation, the shadow quad,
 //   imageSmoothingEnabled, globalAlpha and the style/text props, so a
 //   stackless or shared-wrapper host also ends up with the pre-save state —
@@ -231,7 +225,7 @@ import {
 export const CANVAS_DEFAULT_WIDTH = 300;
 export const CANVAS_DEFAULT_HEIGHT = 150;
 
-// ---- M980 shadowBlur sigma contract (pure helpers, never throw) ----
+// ---- M980 shadowBlur sigma contract ----
 // The HTML Canvas spec defines shadow rendering with
 // `let sigma be shadowBlur / 2` and a Gaussian blur of that standard
 // deviation. Every downstream AIR consumer already speaks that language:
@@ -246,8 +240,8 @@ export function shadowBlurSigma(shadowBlur) {
   try {
     const n = Number(shadowBlur);
     return Number.isFinite(n) && n > 0 ? n / 2 : 0;
-  } catch {
-    return 0;
+  } catch (error) {
+    throw wrapBackendError(CODES.DRAW_FAILED, 'shadowBlurSigma: coercion threw', {}, error);
   }
 }
 
@@ -273,9 +267,9 @@ export function shadowHaloExtent(shadowBlur) {
 // identifier token (currentColor / system keyword the host owns) reports 1,
 // and anything else malformed (e.g. rgba(0,0), !!!not-a-color) reports NaN.
 // Non-string inputs report NaN while bound. With no bound adapter the helper
-// fails closed by throwing ValueCoreAdapterError. Every ValueCoreAdapterError
+// fails closed by throwing ValueCoreAdapterError. Kernel ValueCoreAdapterError
 // (unbound, invalid provider binding, status 11/12, bad UTF-8, throwing export)
-// is rethrown from the catch below instead of degrading to NaN.
+// propagates unchanged; other thrown failures become typed errors with cause.
 const COLOR_PARSE_OPTIONS = Object.freeze({ strict: false });
 
 function requireKernelColorAdapter(operation) {
@@ -301,7 +295,7 @@ export function parseShadowColorAlpha(color) {
     return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return NaN;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'parseShadowColorAlpha failed', {}, error);
   }
 }
 
@@ -324,7 +318,21 @@ const NON_PAINTING_CONTEXT_METHODS = new Set([
 // numbers are never touched.
 const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
 
-// ---- M943 dirty sub-rect tracking (pure helpers; rethrow ValueCoreAdapterError) ----
+function wrapBackendError(code, message, details, cause) {
+  if (cause && typeof cause.code === 'string' && cause.code.startsWith('ERR_AIR_CANVAS_')) {
+    return cause;
+  }
+  let causeText = '';
+  try {
+    causeText = cause && cause.message !== undefined ? String(cause.message) : String(cause ?? '');
+  } catch {
+    causeText = '';
+  }
+  const fullMessage = causeText ? `${message}: ${causeText.slice(0, 300)}` : message;
+  return createCanvasHostError(Error, code, fullMessage, details, cause);
+}
+
+// ---- M943 dirty sub-rect tracking (pure helpers; host exceptions propagate) ----
 // Sentinel returned by faultRectForOp for ops whose affected region cannot be
 // tightly bounded: the caller faults the whole canvas.
 const FULL_DIRTY = Symbol('m943.fullDirty');
@@ -453,8 +461,8 @@ const FULL_CANVAS_COMPOSITE_OPS = new Set([
   'destination-atop', 'xor', 'copy',
 ]);
 
-// Tracked enhanced state value: throws / NaN / Symbol fault 'full' (never a
-// NaN dimension; ValueCoreAdapterError propagates from draw preflight).
+// Tracked enhanced state value: NaN / Symbol fault 'full'; throwing getters
+// propagate typed errors (ValueCoreAdapterError propagates unchanged).
 function trackedStateNum(obj, key) {
   try {
     const v = obj && typeof obj === 'object' ? obj[key] : undefined;
@@ -463,7 +471,7 @@ function trackedStateNum(obj, key) {
     return Number.isFinite(n) ? n : FULL_DIRTY;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return FULL_DIRTY;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'tracked state read failed', { key: String(key) }, error);
   }
 }
 
@@ -475,15 +483,15 @@ function readNumericProp(ctx, key, fallback) {
     return Number.isFinite(n) ? n : fallback;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return NaN;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'numeric context property read failed', { prop: key }, error);
   }
 }
 
 // M560: shadowColor transparency comes from the kernel's parsed alpha
 // (`parseColor(text, { strict: false })`), never a local string/hex shortcut.
 // A null outcome (empty/invalid CSS or host-owned keyword) faults full
-// conservatively unless the string is empty — it never throws and never
-// blocks the host draw. ValueCoreAdapterError always propagates.
+// conservatively unless the string is empty — CSS invalidity never throws.
+// ValueCoreAdapterError and host getter failures propagate.
 function contextHasShadowOrFilter(ctx) {
   try {
     let shadowVisible = false;
@@ -510,7 +518,7 @@ function contextHasShadowOrFilter(ctx) {
     return shadowVisible;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return true;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'shadow/filter state read failed', {}, error);
   }
 }
 
@@ -532,7 +540,7 @@ function preflightDrawColors(ctx) {
       value = ctx[prop];
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
-      continue;
+      throw wrapBackendError(CODES.DRAW_FAILED, `draw preflight read failed for ${prop}`, { prop }, error);
     }
     if (typeof value !== 'string') continue;
     adapter.parseColor(value, COLOR_PARSE_OPTIONS);
@@ -545,7 +553,7 @@ function readFontPx(ctx) {
     return Number.isFinite(px) && px > 0 ? px : 10;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return 10;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'font state read failed', { prop: 'font' }, error);
   }
 }
 
@@ -554,8 +562,8 @@ function readFontPx(ctx) {
 // characters) — `fillText('HELLO', 600, 100)` at 16px with letterSpacing 50px
 // inks out to x=898, far past the `str.length * fontPx` estimate, so the
 // sub-rect upload silently missed ink. Accepts a finite number or a CSS
-// length string ('30px', '30', '-2px'); reads guarded like every other state
-// prop (hostile getter / Symbol / bigint -> 0, never throw). Only a positive
+// length string ('30px', '30', '-2px'); Symbol/bigint/non-finite values give 0,
+// while throwing getters/coercions propagate typed errors. Only a positive
 // spacing widens the bound: a negative spacing contracts the run, and the
 // baseline estimate already over-covers non-spaced advances, so clamping at
 // zero keeps the old bound safe instead of shrinking it.
@@ -576,7 +584,7 @@ function readTextSpacingPx(ctx, key) {
     return Number.isFinite(n) && n > 0 ? n : 0;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return 0;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'text spacing read failed', { prop: key }, error);
   }
 }
 
@@ -592,7 +600,7 @@ function textRectForOp(ctx, name, args) {
       str = String(text);
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
-      return FULL_DIRTY;
+      throw wrapBackendError(CODES.DRAW_FAILED, 'text coercion failed', {}, error);
     }
   }
   const fontPx = readFontPx(ctx);
@@ -621,7 +629,7 @@ function textRectForOp(ctx, name, args) {
     if (typeof a === 'string') align = a;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return FULL_DIRTY;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'textAlign state read failed', { prop: 'textAlign' }, error);
   }
   let x0 = x;
   let x1 = x + wEst;
@@ -666,7 +674,7 @@ function imageDataDestRect(args) {
     imgH = safeNum(src && src.height);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return FULL_DIRTY;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'putImageData source size read failed', {}, error);
   }
   const dx = safeNum(args[1]);
   const dy = safeNum(args[2]);
@@ -677,7 +685,8 @@ function imageDataDestRect(args) {
   return { x: dx, y: dy, width: imgW, height: imgH };
 }
 
-// Returns null (no-op), FULL_DIRTY, or a local-space rect. Never throws.
+// Returns null (no-op), FULL_DIRTY, or a local-space rect. Host getter/coercion
+// exceptions propagate as typed errors.
 function faultRectForOp(ctx, state, name, args) {
   if (name === 'fillRect' || name === 'clearRect' || name === 'strokeRect') {
     const r = rectFromNumbers(args[0], args[1], args[2], args[3], 'null');
@@ -702,7 +711,7 @@ function faultRectForOp(ctx, state, name, args) {
         sh = safeNum(src && src.height);
       } catch (error) {
         if (error instanceof ValueCoreAdapterError) throw error;
-        return FULL_DIRTY;
+        throw wrapBackendError(CODES.DRAW_FAILED, 'drawImage source size read failed', {}, error);
       }
       if (!Number.isFinite(sw) || !Number.isFinite(sh)) return FULL_DIRTY;
       if (sw <= 0 || sh <= 0) return null;
@@ -872,7 +881,8 @@ function registerWrappedOwner(context, owner) {
 
   // M943: compute the dirty fault for a painting call (or update tracked
   // transform state after a non-painting call). Never invokes methods on the
-  // host context. ValueCoreAdapterError from kernel color parsing propagates.
+  // host context. ValueCoreAdapterError from kernel color parsing and wrapped
+  // host getter errors propagate to the caller.
   function noteCallForDirty(name, args) {
     try {
       const isTransform = name === 'save' || name === 'restore' || name === 'translate' || name === 'rotate'
@@ -891,13 +901,7 @@ function registerWrappedOwner(context, owner) {
         return faultRectForOp(context, state, name, args);
       }
       if (contextHasShadowOrFilter(context)) return FULL_DIRTY;
-      let comp = null;
-      try {
-        comp = context.globalCompositeOperation;
-      } catch (error) {
-        if (error instanceof ValueCoreAdapterError) throw error;
-        return FULL_DIRTY;
-      }
+      const comp = context.globalCompositeOperation;
       if (typeof comp !== 'string') return FULL_DIRTY;
       if (FULL_CANVAS_COMPOSITE_OPS.has(comp)) return FULL_DIRTY;
       const raw = faultRectForOp(context, state, name, args);
@@ -908,7 +912,7 @@ function registerWrappedOwner(context, owner) {
       return moved;
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
-      return FULL_DIRTY;
+      throw wrapBackendError(CODES.DRAW_FAILED, `dirty rect preflight failed for ${name}`, { method: name }, error);
     }
   }
   function callEnhanced(name, args) {
@@ -930,8 +934,8 @@ function registerWrappedOwner(context, owner) {
         callArgs[0] = resolved;
       }
     }
-    // M911 P2-1: a missing host method or a host call that throws degrades
-    // to undefined with no dirty bump; tracked enhancements still apply.
+    // A missing host method fails closed (never silently dropped). Host call
+    // exceptions propagate as typed errors with no dirty bump.
     // M560: draw color preflight + dirty fault computation run BEFORE the
     // host call so ValueCoreAdapterError never reaches host draw; dirty
     // version still bumps only after the host call succeeds (M694).
@@ -939,22 +943,18 @@ function registerWrappedOwner(context, owner) {
     let fault;
     if (paint) fault = noteCallForDirty(name, callArgs);
     const fn = readStateProp(target, name);
-    if (typeof fn !== 'function') return undefined;
+    if (typeof fn !== 'function') {
+      throw createCanvasHostError(Error, CODES.DRAW_FAILED, `canvas context method ${name} is not a function`, { method: name });
+    }
     let result;
     try {
       result = Reflect.apply(fn, target, callArgs);
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
-      return undefined;
+      throw wrapBackendError(CODES.DRAW_FAILED, `canvas context method ${name} threw`, { method: name }, error);
     }
     if (paint) {
-      for (const owner of owners) {
-        try {
-          owner.onMutate(fault);
-        } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-        }
-      }
+      for (const owner of owners) owner.onMutate(fault);
     } else {
       noteCallForDirty(name, callArgs);
     }
@@ -967,7 +967,7 @@ function registerWrappedOwner(context, owner) {
         // Canvas 2D is a host API: the host's native TextMetrics is the
         // only measurement truth here. Forward it verbatim (same as the
         // plain path) — never synthesize actual/font boxes from em ratios.
-        // callEnhanced degrades a missing/throwing host method to undefined.
+        // callEnhanced propagates missing/throwing host method errors.
         const result = callEnhanced(name, args);
         for (const owner of owners) {
           if (typeof owner.onMeasureText === 'function') owner.onMeasureText();
@@ -980,24 +980,26 @@ function registerWrappedOwner(context, owner) {
     }
     if (name === 'setTransform') {
       return (...args) => {
-        let m = null;
-        if (args.length >= 6) m = matrix6FromArgs(args);
-        // P2-1: each property read is guarded; a throwing getter degrades
-        // to NaN so the whole setTransform is ignored, never thrown.
-        else if (args.length === 1 && args[0] && typeof args[0] === 'object') m = matrix6FromObject(args[0]);
-        if (m) state.matrix = m;
-        return callEnhanced(name, args);
+        let nextMatrix = null;
+        if (args.length >= 6) nextMatrix = matrix6FromArgs(args);
+        // Non-finite component values keep the matrix unchanged (spec ignore);
+        // throwing getters propagate typed errors.
+        else if (args.length === 1 && args[0] && typeof args[0] === 'object') nextMatrix = matrix6FromObject(args[0]);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'resetTransform') {
       return (...args) => {
+        const result = callEnhanced(name, args);
         state.matrix = [1, 0, 0, 1, 0, 0];
-        return callEnhanced(name, args);
+        return result;
       };
     }
     if (name === 'save') {
       return (...args) => {
-        state.stack.push({
+        const entry = {
           matrix: state.matrix.slice(),
           dash: state.dash.slice(),
           dashOffset: state.dashOffset,
@@ -1013,40 +1015,53 @@ function registerWrappedOwner(context, owner) {
           // the tracked numeric state); snapshot them before the host save
           // so restore() can write them back on stackless/shared hosts.
           hostStyle: snapshotHostStyleState(context),
-        });
-        return callEnhanced(name, args);
+        };
+        const result = callEnhanced(name, args);
+        state.stack.push(entry);
+        return result;
       };
     }
     if (name === 'restore') {
       return (...args) => {
+        const snap = state.stack.length > 0 ? state.stack[state.stack.length - 1] : null;
         const result = callEnhanced(name, args);
-        const snap = state.stack.pop();
         // round-1 P2: seed guard — a snap pushed before seedEnhancedStateFromHost
         // ran (upgrade race) may predate the smoothing seed; never restore undefined.
         if (snap) {
-          state.matrix = snap.matrix;
-          state.dash = snap.dash;
-          state.dashOffset = snap.dashOffset;
-          state.alpha = snap.alpha;
-          state.lineWidth = snap.lineWidth;
-          state.shadowBlur = snap.shadowBlur;
-          state.shadowOffsetX = snap.shadowOffsetX;
-          state.shadowOffsetY = snap.shadowOffsetY;
-          state.shadowColor = snap.shadowColor;
-          state.smoothing = snap.smoothing === undefined ? state.smoothing : snap.smoothing;
-          state.composite = snap.composite;
-          // M1276: push the whole tracked state back to the host — shadow
-          // quad (M980), imageSmoothingEnabled (M1016), globalAlpha (M1048),
-          // plus lineWidth/globalCompositeOperation/lineDashOffset/dash and
-          // the transform matrix (setTransform). Guarded so a throwing host
-          // setter never breaks restore; on a spec host the pop already
-          // produced the same values, making the write-back idempotent.
-          writeTrackedStateToHost(context, state);
-          // M1276: same write-back for the host-owned style/text snapshot
-          // (fillStyle/strokeStyle/font/textAlign/...). Object styles are
-          // identity-restored; stackless string->string color changes stay
-          // host-owned per the M1048 pin (documented gap, see header).
-          restoreHostStyleState(context, snap.hostStyle);
+          const next = {
+            matrix: snap.matrix,
+            dash: snap.dash,
+            dashOffset: snap.dashOffset,
+            alpha: snap.alpha,
+            lineWidth: snap.lineWidth,
+            shadowBlur: snap.shadowBlur,
+            shadowOffsetX: snap.shadowOffsetX,
+            shadowOffsetY: snap.shadowOffsetY,
+            shadowColor: snap.shadowColor,
+            smoothing: snap.smoothing === undefined ? state.smoothing : snap.smoothing,
+            composite: snap.composite,
+          };
+          try {
+            writeTrackedStateToHost(context, next);
+            restoreHostStyleState(context, snap.hostStyle);
+          } catch (error) {
+            state.dirtyTransformUnknown = true;
+            for (const owner of owners) owner.onMutate(FULL_DIRTY);
+            if (error instanceof ValueCoreAdapterError) throw error;
+            throw wrapBackendError(CODES.DRAW_FAILED, 'restore write-back failed', {}, error);
+          }
+          state.stack.pop();
+          state.matrix = next.matrix;
+          state.dash = next.dash;
+          state.dashOffset = next.dashOffset;
+          state.alpha = next.alpha;
+          state.lineWidth = next.lineWidth;
+          state.shadowBlur = next.shadowBlur;
+          state.shadowOffsetX = next.shadowOffsetX;
+          state.shadowOffsetY = next.shadowOffsetY;
+          state.shadowColor = next.shadowColor;
+          state.smoothing = next.smoothing;
+          state.composite = next.composite;
         }
         return result;
       };
@@ -1055,56 +1070,69 @@ function registerWrappedOwner(context, owner) {
       return (...args) => {
         const tx = safeNum(args[0]);
         const ty = safeNum(args[1]);
-        if (Number.isFinite(tx) && Number.isFinite(ty)) {
-          state.matrix = matrixMultiplyLocal(state.matrix, 1, 0, 0, 1, tx, ty);
-        }
-        return callEnhanced(name, args);
+        const nextMatrix = Number.isFinite(tx) && Number.isFinite(ty)
+          ? matrixMultiplyLocal(state.matrix, 1, 0, 0, 1, tx, ty)
+          : null;
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'scale') {
       return (...args) => {
         const sx = safeNum(args[0]);
         const sy = safeNum(args[1]);
-        if (Number.isFinite(sx) && Number.isFinite(sy)) {
-          state.matrix = matrixMultiplyLocal(state.matrix, sx, 0, 0, sy, 0, 0);
-        }
-        return callEnhanced(name, args);
+        const nextMatrix = Number.isFinite(sx) && Number.isFinite(sy)
+          ? matrixMultiplyLocal(state.matrix, sx, 0, 0, sy, 0, 0)
+          : null;
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'rotate') {
       return (...args) => {
         const a = safeNum(args[0]);
+        let nextMatrix = null;
         if (Number.isFinite(a)) {
           const c = Math.cos(a);
           const sn = Math.sin(a);
-          state.matrix = matrixMultiplyLocal(state.matrix, c, sn, -sn, c, 0, 0);
+          nextMatrix = matrixMultiplyLocal(state.matrix, c, sn, -sn, c, 0, 0);
         }
-        return callEnhanced(name, args);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'transform') {
       return (...args) => {
+        let nextMatrix = null;
         if (args.length >= 6) {
           const nums = matrix6FromArgs(args);
-          if (nums) state.matrix = matrixMultiply(state.matrix, nums);
+          if (nums) nextMatrix = matrixMultiply(state.matrix, nums);
         }
-        return callEnhanced(name, args);
+        const result = callEnhanced(name, args);
+        if (nextMatrix) state.matrix = nextMatrix;
+        return result;
       };
     }
     if (name === 'setLineDash') {
       return (...args) => {
         const list = coerceDashList(args[0]);
-        if (!dashListValid(list)) return undefined;
-        // P2-1: call the host BEFORE committing the tracked copy, and only
-        // when the host actually has setLineDash. A missing/throwing host
-        // leaves tracked state untouched so the two never desync.
+        if (!dashListValid(list)) {
+          throw createCanvasHostError(RangeError, CODES.DRAW_FAILED, 'setLineDash: invalid dash list');
+        }
+        // Call the host BEFORE committing the tracked copy. A throwing host
+        // method leaves tracked state untouched so the two never desync.
         const hostFn = readStateProp(context, 'setLineDash');
-        if (typeof hostFn !== 'function') return undefined;
+        if (typeof hostFn !== 'function') {
+          throw createCanvasHostError(Error, CODES.DRAW_FAILED, 'canvas context method setLineDash is not a function', { method: 'setLineDash' });
+        }
         try {
           Reflect.apply(hostFn, context, [list.slice()]);
         } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
-          return undefined;
+          throw wrapBackendError(CODES.DRAW_FAILED, 'setLineDash failed', { method: 'setLineDash' }, error);
         }
         state.dash = list.slice();
         return undefined;
@@ -1238,26 +1266,24 @@ function registerWrappedOwner(context, owner) {
           // M560: draw color preflight + dirty fault computation run BEFORE
           // the host paint so kernel faults/unbound adapters throw
           // ValueCoreAdapterError with zero new host draw calls.
-          let fault;
-          if (paint) {
-            try {
-              fault = noteCallForDirty(name, callArgs);
-            } catch (error) {
-              if (error instanceof ValueCoreAdapterError) throw error;
-              fault = FULL_DIRTY;
-            }
+          const fault = paint ? noteCallForDirty(name, callArgs) : undefined;
+          const hostFn = target[prop];
+          if (typeof hostFn !== 'function') {
+            throw createCanvasHostError(Error, CODES.DRAW_FAILED, `canvas context method ${name} is not a function`, { method: name });
           }
-          const result = Reflect.apply(target[prop], target, callArgs);
+          let result;
+          try {
+            result = Reflect.apply(hostFn, target, callArgs);
+          } catch (error) {
+            if (error instanceof ValueCoreAdapterError) throw error;
+            throw wrapBackendError(CODES.DRAW_FAILED, `canvas context method ${name} threw`, { method: name }, error);
+          }
           // Bump dirty only after the host call succeeds: a throwing paint or a
           // throwing source resolver must not advance the version (M694).
           if (paint) {
             for (const owner of owners) owner.onMutate(fault === undefined ? FULL_DIRTY : fault);
           } else {
-            try {
-              noteCallForDirty(name, callArgs);
-            } catch (error) {
-              if (error instanceof ValueCoreAdapterError) throw error;
-            }
+            noteCallForDirty(name, callArgs);
           }
           return result;
         });
@@ -1268,33 +1294,31 @@ function registerWrappedOwner(context, owner) {
       if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
         const n = safeNum(value);
         if (!Number.isFinite(n)) return true;
-        if (prop === 'globalAlpha') {
-          if (n < 0 || n > 1) return true;
-          state.alpha = n;
-        } else if (prop === 'lineWidth') {
-          if (n < 0) return true;
-          state.lineWidth = n;
-        } else if (prop === 'shadowBlur') {
-          if (n < 0) return true;
-          state.shadowBlur = n;
-        } else if (prop === 'shadowOffsetX') {
-          state.shadowOffsetX = n;
-        } else if (prop === 'shadowOffsetY') {
-          state.shadowOffsetY = n;
-        } else if (prop === 'lineDashOffset') {
-          state.dashOffset = n;
-        }
-        try { target[prop] = n; } catch (error) {
+        if (prop === 'globalAlpha' && (n < 0 || n > 1)) return true;
+        if ((prop === 'lineWidth' || prop === 'shadowBlur') && n < 0) return true;
+        try {
+          target[prop] = n;
+        } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
+          throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        if (prop === 'globalAlpha') state.alpha = n;
+        else if (prop === 'lineWidth') state.lineWidth = n;
+        else if (prop === 'shadowBlur') state.shadowBlur = n;
+        else if (prop === 'shadowOffsetX') state.shadowOffsetX = n;
+        else if (prop === 'shadowOffsetY') state.shadowOffsetY = n;
+        else if (prop === 'lineDashOffset') state.dashOffset = n;
         return true;
       }
       if (state.enhance && prop === 'globalCompositeOperation') {
         if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
-        state.composite = value;
-        try { target[prop] = value; } catch (error) {
+        try {
+          target[prop] = value;
+        } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
+          throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.composite = value;
         return true;
       }
       // M980: shadowColor is a string state prop. Any non-empty string
@@ -1305,24 +1329,31 @@ function registerWrappedOwner(context, owner) {
       // parseShadowColorAlpha's parse verdict or dropped here, or their
       // glow silently vanishes. Only non-string writes
       // and '' are ignored per CSSOM, leaving the previous color
-      // untouched; accepted writes are tracked verbatim for readback and
-      // restore write-back (never thrown, hostile objects included).
+      // untouched; accepted writes commit tracked state after the host setter
+      // succeeds (host setter errors propagate typed, tracked state unchanged).
       if (state.enhance && prop === 'shadowColor') {
         if (typeof value !== 'string' || value === '') return true;
-        state.shadowColor = value;
-        try { target[prop] = value; } catch (error) {
+        try {
+          target[prop] = value;
+        } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
+          throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.shadowColor = value;
         return true;
       }
       // M1016: imageSmoothingEnabled writes are Boolean-coerced per
-      // WebIDL boolean conversion (undefined → false), tracked, and
-      // forwarded to the host verbatim so capable hosts keep the value.
+      // WebIDL boolean conversion (undefined → false), forwarded to the host
+      // verbatim, then committed to tracked state after host success.
       if (state.enhance && prop === 'imageSmoothingEnabled') {
-        state.smoothing = Boolean(value);
-        try { target[prop] = state.smoothing; } catch (error) {
+        const next = Boolean(value);
+        try {
+          target[prop] = next;
+        } catch (error) {
           if (error instanceof ValueCoreAdapterError) throw error;
+          throw wrapBackendError(CODES.DRAW_FAILED, `context property ${prop} write failed`, { prop: String(prop) }, error);
         }
+        state.smoothing = next;
         return true;
       }
       target[prop] = value;
@@ -1347,38 +1378,34 @@ function unregisterWrappedOwner(context, owner) {
 
 
 // ---- M911 wrapped-context fidelity helpers (enhanceContext only) ----
-// Pure number coercion mirroring WebIDL double conversion for the state
-// props and method args below: Number(), with throwing valueOf/getters
-// collapsing to NaN (callers then apply the spec ignore/zero rules).
+// Number coercion for the state props and method args below: non-number values
+// use Number(); throwing valueOf/toString propagate typed errors.
 function safeNum(value) {
   if (typeof value === 'number') return value;
   try {
     return Number(value);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return NaN;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'numeric argument coercion failed', {}, error);
   }
 }
 
-// Guarded property read + numeric coercion (P2-1): a throwing getter
-// degrades to NaN so matrix-shaped inputs never throw through the wrapper.
 function safePropNum(obj, key) {
   try {
     const v = obj[key];
     return typeof v === 'number' ? v : safeNum(v);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return NaN;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'numeric property read failed', { prop: String(key) }, error);
   }
 }
 
-// Guarded indexed read (P2-1): a throwing index getter degrades to NaN.
 function safeIndexNum(input, index) {
   try {
     return safeNum(input[index]);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return NaN;
+    throw wrapBackendError(CODES.DRAW_FAILED, 'indexed element read failed', { index }, error);
   }
 }
 
@@ -1416,9 +1443,9 @@ function matrix6FromObject(o) {
 }
 
 // Seed tracked enhanced state from the host context (P2-4 upgrade and
-// first enhanced wrap). All reads guarded; invalid host values fall back
-// to spec defaults. Matrix and dash cannot be read back from a plain host,
-// so they start at identity/[] unless the host exposes a readable matrix.
+// first enhanced wrap). Invalid host values use spec defaults; throwing
+// host getters/methods propagate typed errors. Matrix and dash start at
+// identity/[] unless the host exposes a readable matrix / dash list.
 function seedEnhancedStateFromHost(state, context) {
   const num = (prop, fallback) => {
     const v = safePropNum(context, prop);
@@ -1432,42 +1459,26 @@ function seedEnhancedStateFromHost(state, context) {
   state.shadowBlur = sb >= 0 ? sb : 0;
   state.shadowOffsetX = num('shadowOffsetX', 0);
   state.shadowOffsetY = num('shadowOffsetY', 0);
-  // M980: seed the tracked shadowColor verbatim from the host (guarded
-  // read; a non-string host value keeps the transparent default).
   const hostShadowColor = readStateProp(context, 'shadowColor');
   state.shadowColor = typeof hostShadowColor === 'string' ? hostShadowColor : 'rgba(0, 0, 0, 0)';
-  // round-1 P2: seed the tracked smoothing like shadowColor, so an enhanced
-  // wrap over a host preset to false snapshots false on save(); otherwise
-  // restore() would write the default true back over the host's false.
   const hostSmoothing = readStateProp(context, 'imageSmoothingEnabled');
   if (typeof hostSmoothing === 'boolean') state.smoothing = hostSmoothing;
   state.dashOffset = num('lineDashOffset', 0);
   const comp = readStateProp(context, 'globalCompositeOperation');
   state.composite = typeof comp === 'string' && VALID_COMPOSITE_OPS.has(comp) ? comp : 'source-over';
-  // Best-effort dash seed via host getLineDash (guarded; copy-isolated).
-  try {
-    const fn = readStateProp(context, 'getLineDash');
-    if (typeof fn === 'function') {
-      const list = fn.call(context);
-      const coerced = coerceDashList(list);
-      if (dashListValid(coerced)) state.dash = coerced.slice();
-    }
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
+  const dashFn = readStateProp(context, 'getLineDash');
+  if (typeof dashFn === 'function') {
+    const list = dashFn.call(context);
+    const coerced = coerceDashList(list);
+    if (dashListValid(coerced)) state.dash = coerced.slice();
   }
-  // Best-effort matrix seed via host getTransform (guarded). Hosts without
-  // getTransform (or returning non-matrix shapes) keep identity.
-  try {
-    const fn = readStateProp(context, 'getTransform');
-    if (typeof fn === 'function') {
-      const t = fn.call(context);
-      if (t && typeof t === 'object') {
-        const nums = matrix6FromObject(t);
-        if (nums) state.matrix = nums;
-      }
+  const transformFn = readStateProp(context, 'getTransform');
+  if (typeof transformFn === 'function') {
+    const t = transformFn.call(context);
+    if (t && typeof t === 'object') {
+      const nums = matrix6FromObject(t);
+      if (nums) state.matrix = nums;
     }
-  } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
   }
   state.stack.length = 0;
 }
@@ -1495,19 +1506,20 @@ const NUMERIC_STATE_PROPS = new Set([
 ]);
 
 // M980: push the tracked shadow quad back to the host after restore
-// (values forward verbatim; guarded so a throwing host setter is a no-op).
+// (values forward verbatim; throwing setters propagate typed errors).
 function writeShadowStateToHost(context, state) {
-  try { context.shadowBlur = state.shadowBlur; } catch (error) {
+  writeHostProp(context, 'shadowBlur', state.shadowBlur);
+  writeHostProp(context, 'shadowOffsetX', state.shadowOffsetX);
+  writeHostProp(context, 'shadowOffsetY', state.shadowOffsetY);
+  writeHostProp(context, 'shadowColor', state.shadowColor);
+}
+
+function writeHostProp(context, prop, value) {
+  try {
+    context[prop] = value;
+  } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.shadowOffsetX = state.shadowOffsetX; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.shadowOffsetY = state.shadowOffsetY; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.shadowColor = state.shadowColor; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
+    throw wrapBackendError(CODES.DRAW_FAILED, `restore write-back failed for ${prop}`, { prop }, error);
   }
 }
 
@@ -1560,11 +1572,7 @@ function restoreHostStyleState(context, snapshot) {
     // objects, string<->object changes, and all non-color props — writes
     // back so no stale style outlives restore().
     if (isColorStyle && typeof saved === 'string' && typeof current === 'string') continue;
-    try {
-      context[prop] = saved;
-    } catch (error) {
-      if (error instanceof ValueCoreAdapterError) throw error;
-    }
+    writeHostProp(context, prop, saved);
   }
 }
 
@@ -1572,32 +1580,24 @@ function restoreHostStyleState(context, snapshot) {
 // A spec host's pop already produced the same values (idempotent writes);
 // stackless / shared-wrapper hosts need every tracked property written back
 // so later draws never see a stale alpha/lineWidth/composite/shadow/matrix/
-// dash. Every write is guarded so a throwing host setter never breaks
-// restore; tracked readbacks still answer.
+// dash. Host setter/method failures propagate typed errors.
 function writeTrackedStateToHost(context, state) {
   writeShadowStateToHost(context, state);
-  try { context.imageSmoothingEnabled = state.smoothing; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
+  writeHostProp(context, 'imageSmoothingEnabled', state.smoothing);
   // M1048: the host applies globalAlpha * colorAlpha once; the tracked value
   // was validated on write (finite, in [0, 1]) and the snapshot predates any
   // later invalid write, so exactly one validated value reaches the host.
-  try { context.globalAlpha = state.alpha; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.lineWidth = state.lineWidth; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.globalCompositeOperation = state.composite; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
-  try { context.lineDashOffset = state.dashOffset; } catch (error) {
-    if (error instanceof ValueCoreAdapterError) throw error;
-  }
+  writeHostProp(context, 'globalAlpha', state.alpha);
+  writeHostProp(context, 'lineWidth', state.lineWidth);
+  writeHostProp(context, 'globalCompositeOperation', state.composite);
+  writeHostProp(context, 'lineDashOffset', state.dashOffset);
   const setLineDashFn = readStateProp(context, 'setLineDash');
   if (typeof setLineDashFn === 'function' && Array.isArray(state.dash)) {
-    try { Reflect.apply(setLineDashFn, context, [state.dash.slice()]); } catch (error) {
+    try {
+      Reflect.apply(setLineDashFn, context, [state.dash.slice()]);
+    } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
+      throw wrapBackendError(CODES.DRAW_FAILED, 'restore setLineDash write-back failed', {}, error);
     }
   }
   const setTransformFn = readStateProp(context, 'setTransform');
@@ -1607,6 +1607,7 @@ function writeTrackedStateToHost(context, state) {
       Reflect.apply(setTransformFn, context, [mm[0], mm[1], mm[2], mm[3], mm[4], mm[5]]);
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
+      throw wrapBackendError(CODES.DRAW_FAILED, 'restore setTransform write-back failed', {}, error);
     }
   }
 }
@@ -1641,7 +1642,7 @@ function readStateProp(target, prop) {
     return target[prop];
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
-    return undefined;
+    throw wrapBackendError(CODES.DRAW_FAILED, `context property ${String(prop)} read failed`, { prop: String(prop) }, error);
   }
 }
 
@@ -1752,32 +1753,22 @@ function parseFontSizePx(font) {
   return px;
 }
 
-// WebIDL sequence<unrestricted double> conversion for setLineDash:
-// copy elements, negative or NaN throws IndexSizeError per spec; the
-// wrapper collapses any throw to the documented form (no dash change).
+// Convert setLineDash input to an array: non-array array-likes are copied via
+// length/index reads (throwing getters propagate typed errors). dashListValid
+// rejects invalid lengths and non-finite/negative entries, and setLineDash
+// throws a typed ERR_AIR_CANVAS_DRAW_FAILED error for such invalid lists.
 function coerceDashList(input) {
   if (input === undefined || input === null) return null;
   if (!Array.isArray(input)) {
-    try {
-      const len = input.length;
-      if (typeof len !== 'number' || !Number.isFinite(len) || len < 0 || len > 100000) return null;
-      const out = [];
-      for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
-      return out;
-    } catch {
-      return null;
-    }
+    const len = Number(input.length);
+    if (!Number.isFinite(len) || len < 0 || len > 100000) return null;
+    const out = [];
+    for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
+    return out;
   }
   const out = [];
-  // P2-1: input.length / input[i] may be throwing getters (hostile array);
-  // every read is guarded and degrades to NaN (then dashListValid rejects).
-  let len = 0;
-  try {
-    len = input.length;
-  } catch {
-    return null;
-  }
-  if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return null;
+  const len = Number(input.length);
+  if (!Number.isFinite(len) || len < 0) return null;
   for (let i = 0; i < Math.floor(len); i += 1) out.push(safeIndexNum(input, i));
   return out;
 }
@@ -1955,13 +1946,13 @@ function readDimension(element, prop) {
   let propRaw;
   try {
     attrRaw = readAttrRaw(element, prop);
-  } catch {
-    attrRaw = undefined;
+  } catch (error) {
+    throw wrapBackendError(CODES.INVALID_ELEMENT, `readDimension: failed reading ${prop} attribute`, { prop }, error);
   }
   try {
     propRaw = element ? element[prop] : undefined;
-  } catch {
-    propRaw = undefined;
+  } catch (error) {
+    throw wrapBackendError(CODES.INVALID_ELEMENT, `readDimension: failed reading ${prop} property`, { prop }, error);
   }
 
   const fallback = prop === 'width' ? CANVAS_DEFAULT_WIDTH : CANVAS_DEFAULT_HEIGHT;
@@ -2024,12 +2015,7 @@ function isAirVnodeElementLike(value) {
   if (value.__airHostCanvas === true) return false;
   if (value._attrs && typeof value._attrs.get === 'function') return true;
   if (value.attributes && typeof value.attributes.get === 'function') return true;
-  let doc = null;
-  try {
-    doc = value.ownerDocument;
-  } catch {
-    return false;
-  }
+  const doc = value.ownerDocument;
   return !!doc && typeof doc === 'object' && '_canvasBackend' in doc;
 }
 
@@ -2120,33 +2106,11 @@ function resolveFactoryFromEnv(env, opts = {}) {
   return realFactory || documentFactory || offscreenFactory || hostCanvasFactory || hostOffscreenFactory;
 }
 
-// Resolve a factory that can mint a real canvas element (synchronous toDataURL) from
-// the injected options/env, or null when the host only offers OffscreenCanvas-shaped
-// factories. Used as the toDataURL encode fallback when the drawing backing itself
-// has no synchronous encoder.
-function resolveRealCanvasFactory(opts, env) {
-  if (typeof opts.createRealCanvas === 'function') {
-    return (w, h, el) => opts.createRealCanvas(w, h, el);
-  }
-  if (env && typeof env.createRealCanvas === 'function') {
-    return (w, h, el) => env.createRealCanvas(w, h, el);
-  }
-  const doc = (env && (env.realDocument || env.document || env.documentRef))
-    || (opts.documentRef && typeof opts.documentRef.createElement === 'function' ? opts.documentRef : null);
-  if (doc && typeof doc.createElement === 'function') {
-    return makeDocumentCanvasFactory(doc);
-  }
-  if (env && typeof env.createCanvas === 'function') {
-    return (w, h, el) => env.createCanvas(w, h, el);
-  }
-  return null;
-}
-
 function isContextLostGl(gl) {
   try {
     return !!gl && typeof gl.isContextLost === 'function' && gl.isContextLost() === true;
-  } catch {
-    return false;
+  } catch (err) {
+    throw wrapBackendError(CODES.WEBGL2_UNAVAILABLE, 'webgl2 isContextLost check threw', { kind: 'webgl2' }, err);
   }
 }
 
@@ -2179,7 +2143,6 @@ export function createCanvasBackend(options = {}) {
 
   const env = opts.env && typeof opts.env === 'object' ? opts.env : null;
   const injectedFactory = resolveFactoryFromEnv(env, opts);
-  const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
   const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
@@ -2197,7 +2160,6 @@ export function createCanvasBackend(options = {}) {
   const wrapContexts = opts.wrapContexts !== false;
   const enhanceContext = opts.enhanceContext === true;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
-  const strictErrors = opts.strictErrors === true;
   // M1192: texture-source unwrap installer injected by the boot layer (DI;
   // air-canvas-host must not import air-web-boot). Optional; absent = no-op.
   const glSourceUnwrapInstaller = typeof opts.installGlSourceUnwrap === 'function'
@@ -2323,18 +2285,14 @@ export function createCanvasBackend(options = {}) {
   }
 
   function peekRecordDirtyRect(rec) {
-    try {
-      // Unwrapped recording is impossible: never claim a sub-rect (M943).
-      if (wrapContexts === false || !rec.context2d) return 'full';
-      if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return 'full';
-      if (rec.dirtyRect === null || rec.dirtyRect === undefined) return null;
-      const clipped = clipRectToCanvas(rec.dirtyRect, rec.width, rec.height);
-      if (clipped === null) return null;
-      if (rec.width > 0 && rec.height > 0 && clipped.width * clipped.height > 0.5 * rec.width * rec.height) return 'full';
-      return clipped;
-    } catch {
-      return 'full';
-    }
+    // Unwrapped recording is impossible: never claim a sub-rect (M943).
+    if (wrapContexts === false || !rec.context2d) return 'full';
+    if (rec.dirtyRect === FULL_DIRTY || rec.dirtyFull === true) return 'full';
+    if (rec.dirtyRect === null || rec.dirtyRect === undefined) return null;
+    const clipped = clipRectToCanvas(rec.dirtyRect, rec.width, rec.height);
+    if (clipped === null) return null;
+    if (rec.width > 0 && rec.height > 0 && clipped.width * clipped.height > 0.5 * rec.width * rec.height) return 'full';
+    return clipped;
   }
 
   function resetRecordDirtyRect(rec) {
@@ -2367,8 +2325,8 @@ export function createCanvasBackend(options = {}) {
       hostCanvasesCreated += 1;
       try {
         Object.defineProperty(rec.hostCanvas, '__airHostCanvas', { value: true, configurable: true, enumerable: false });
-      } catch {
-        rec.hostCanvas.__airHostCanvas = true;
+      } catch (err) {
+        throw wrapBackendError(CODES.BACKING_UNAVAILABLE, 'adopted host canvas __airHostCanvas tagging failed', {}, err);
       }
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
@@ -2415,8 +2373,8 @@ export function createCanvasBackend(options = {}) {
     hostCanvasesCreated += 1;
     try {
       Object.defineProperty(hostCanvas, '__airHostCanvas', { value: true, configurable: true, enumerable: false });
-    } catch {
-      hostCanvas.__airHostCanvas = true;
+    } catch (err) {
+      throw wrapBackendError(CODES.BACKING_UNAVAILABLE, 'host canvas __airHostCanvas tagging failed', {}, err);
     }
     syncHostCanvasSize(rec, width, height, operation);
     return hostCanvas;
@@ -2568,8 +2526,9 @@ export function createCanvasBackend(options = {}) {
     try {
       const result = glSourceUnwrapInstaller(gl, api);
       if (result && result.installed === true) glSourceUnwrapInstalledContexts += 1;
-    } catch {
+    } catch (err) {
       glSourceUnwrapInstallErrors += 1;
+      throw wrapBackendError(CODES.WEBGL2_UNAVAILABLE, 'installGlSourceUnwrap failed', { kind: 'webgl2' }, err);
     }
   }
 
@@ -2609,16 +2568,12 @@ export function createCanvasBackend(options = {}) {
       rec.webgl2Context = null;
       rec.webgl2Attempted = false;
       errors += 1;
-      if (strictErrors) {
-        throw createCanvasHostError(
-          Error,
-          CODES.WEBGL2_UNAVAILABLE,
-          `createCanvasBackend.getContext: getWebGL2 threw: ${err && err.message ? err.message : String(err)}`,
-          { kind: 'webgl2', element: elementLabel(element) },
-          err,
-        );
-      }
-      return null;
+      throw wrapBackendError(
+        CODES.WEBGL2_UNAVAILABLE,
+        `createCanvasBackend.getContext: getWebGL2 threw: ${err && err.message ? err.message : String(err)}`,
+        { kind: 'webgl2', element: elementLabel(element) },
+        err,
+      );
     }
     if (gl && isContextLostGl(gl)) {
       webgl2Recoveries += 1;
@@ -2737,8 +2692,6 @@ export function createCanvasBackend(options = {}) {
     const hostCanvas = ensureHostCanvas(targetRec, width, height, 'toDataURL');
 
     if (typeof hostCanvas.toDataURL !== 'function') {
-      const encoded = tryEncodeViaRealBacking(targetRec, hostCanvas, mime, quality);
-      if (encoded !== null && encoded !== undefined) return encoded;
       if (typeof hostCanvas.convertToBlob === 'function' && opts.asyncToDataURL !== true) {
         errors += 1;
         throw createCanvasHostError(
@@ -2771,69 +2724,6 @@ export function createCanvasBackend(options = {}) {
         { mime, quality: quality === undefined ? null : quality },
         err,
       );
-    }
-  }
-
-  // Copy the (possibly OffscreenCanvas) drawing backing into a lazily created real
-  // canvas and encode there. Returns null when no real-canvas factory is available,
-  // the minted canvas still lacks toDataURL, or the pixel copy itself fails — the
-  // caller then raises the structured TO_DATA_URL_UNSUPPORTED error as before.
-  function tryEncodeViaRealBacking(rec, hostCanvas, mime, quality) {
-    if (typeof realCanvasFactory !== 'function') return null;
-    const width = Math.max(1, Math.round(readBackingDimension(hostCanvas, 'width') > 0
-      ? readBackingDimension(hostCanvas, 'width')
-      : rec.width));
-    const height = Math.max(1, Math.round(readBackingDimension(hostCanvas, 'height') > 0
-      ? readBackingDimension(hostCanvas, 'height')
-      : rec.height));
-
-    let encodeCanvas = rec.encodeCanvas;
-    if (!encodeCanvas || typeof encodeCanvas.toDataURL !== 'function') {
-      let minted = null;
-      try {
-        minted = realCanvasFactory(width, height, rec.element);
-      } catch {
-        return null;
-      }
-      if (!isHostCanvasLike(minted) || typeof minted.toDataURL !== 'function') return null;
-      encodeCanvas = minted;
-      rec.encodeCanvas = minted;
-    }
-
-    // M80 round-3: cache each backing read once (the width/height readbacks
-    // are property getters on real hosts; re-reading the second dimension
-    // after the first compare duplicated work per encode).
-    const encW = readBackingDimension(encodeCanvas, 'width');
-    const encH = readBackingDimension(encodeCanvas, 'height');
-    if (encW !== width || encH !== height) {
-      try {
-        encodeCanvas.width = width;
-        encodeCanvas.height = height;
-      } catch {
-        return null;
-      }
-    }
-
-    try {
-      const sourceCtx = rec.rawContext2d || null;
-      let encodeCtx = null;
-      if (typeof encodeCanvas.getContext === 'function') {
-        encodeCtx = encodeCanvas.getContext('2d');
-      }
-      if (encodeCtx && sourceCtx && typeof sourceCtx.getImageData === 'function'
-        && typeof encodeCtx.putImageData === 'function') {
-        const pixels = sourceCtx.getImageData(0, 0, width, height);
-        encodeCtx.putImageData(pixels, 0, 0);
-      } else if (encodeCtx && typeof encodeCtx.drawImage === 'function') {
-        encodeCtx.drawImage(hostCanvas, 0, 0);
-      } else {
-        return null;
-      }
-      const encoded = quality === undefined ? encodeCanvas.toDataURL(mime) : encodeCanvas.toDataURL(mime, quality);
-      toDataURLFallbackEncodes += 1;
-      return encoded;
-    } catch {
-      return null;
     }
   }
 
@@ -2993,23 +2883,15 @@ export function createCanvasBackend(options = {}) {
       // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
       // never resize their possibly-shared GL canvas from a read-only version query.
       if (rec.hostCanvas && !(rec.webgl2Context && !rec.context2d)) {
-        // A version query is read-only callers' hot path: the presenter polls it
-        // every frame. A failed sync (throwing backing setter, or an over-cap
-        // resize) must not break the poll — return the last known version.
-        // syncElement/getContext still surface the structured failure.
-        try {
-          syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
-        } catch {
-          // last known version below
-        }
+        syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
       }
       return rec.dirtyVersion;
     }
     if (typeof canvasElOrInput.__drawVersion === 'function') {
       try {
         return canvasElOrInput.__drawVersion();
-      } catch {
-        return null;
+      } catch (err) {
+        throw wrapBackendError(CODES.BACKING_UNAVAILABLE, 'getDirtyVersion: __drawVersion threw', {}, err);
       }
     }
     if (typeof canvasElOrInput.drawVersion === 'number' && Number.isFinite(canvasElOrInput.drawVersion)) {
@@ -3022,8 +2904,8 @@ export function createCanvasBackend(options = {}) {
       try {
         const v = canvasElOrInput.getDirtyVersion();
         return typeof v === 'number' && Number.isFinite(v) ? v : null;
-      } catch {
-        return null;
+      } catch (err) {
+        throw wrapBackendError(CODES.BACKING_UNAVAILABLE, 'getDirtyVersion: source getDirtyVersion threw', {}, err);
       }
     }
     return null;
@@ -3038,47 +2920,35 @@ export function createCanvasBackend(options = {}) {
     return true;
   }
 
-  // M943 dirty-rect read/consume/reset. Never throw when disposed: peek
-  // returns null and consume returns 'full' (a disposed backend uploads full).
+  // M943 dirty-rect read/consume/reset. Disposed/untracked inputs return their
+  // documented status values; unexpected failures propagate typed errors.
   function peekDirtyRect(canvasElOrInput) {
-    try {
-      if (disposed) return null;
-      if (!isObjectLike(canvasElOrInput)) return null;
-      const rec = lookupRecord(canvasElOrInput);
-      if (!rec) return null;
-      return peekRecordDirtyRect(rec);
-    } catch {
-      return 'full';
-    }
+    if (disposed) return null;
+    if (!isObjectLike(canvasElOrInput)) return null;
+    const rec = lookupRecord(canvasElOrInput);
+    if (!rec) return null;
+    return peekRecordDirtyRect(rec);
   }
 
   function consumeDirtyRects(canvasElOrInput, options) {
-    try {
-      if (disposed) return 'full';
-      if (!isObjectLike(canvasElOrInput)) return null;
-      const rec = lookupRecord(canvasElOrInput);
-      if (!rec) return null;
-      const rect = peekRecordDirtyRect(rec);
-      const opts = options && typeof options === 'object' ? options : null;
-      const doReset = (opts === null || opts.reset !== false) && rect !== null;
-      if (doReset) resetRecordDirtyRect(rec);
-      return rect;
-    } catch {
-      return 'full';
-    }
+    if (disposed) return 'full';
+    if (!isObjectLike(canvasElOrInput)) return null;
+    const rec = lookupRecord(canvasElOrInput);
+    if (!rec) return null;
+    const rect = peekRecordDirtyRect(rec);
+    const opts = options && typeof options === 'object' ? options : null;
+    const doReset = (opts === null || opts.reset !== false) && rect !== null;
+    if (doReset) resetRecordDirtyRect(rec);
+    return rect;
   }
 
   function resetDirtyRects(canvasElOrInput) {
-    try {
-      if (disposed) return false;
-      if (!isObjectLike(canvasElOrInput)) return false;
-      const rec = lookupRecord(canvasElOrInput);
-      if (!rec) return false;
-      resetRecordDirtyRect(rec);
-      return true;
-    } catch {
-      return false;
-    }
+    if (disposed) return false;
+    if (!isObjectLike(canvasElOrInput)) return false;
+    const rec = lookupRecord(canvasElOrInput);
+    if (!rec) return false;
+    resetRecordDirtyRect(rec);
+    return true;
   }
 
   function syncElement(canvasEl) {
