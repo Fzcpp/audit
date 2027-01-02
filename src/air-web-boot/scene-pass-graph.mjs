@@ -557,17 +557,31 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const sourcePackedInstances = sourcePackedBuffer
     ? Math.floor(sourcePackedBuffer.length / stride)
     : -1;
-  if (slicedRanges && instanceCount !== itemCount) {
+  if (slicedRanges) {
     const meta = [];
-    if (Array.isArray(planArg.meta) && planArg.meta.length >= declaredPackedInstances) {
-      for (let k = 0; k < instanceCount; k += 1) {
-        const it = planArg.meta[Number(ranges[start * 2]) + k];
-        meta.push(it === undefined ? items[0] : it);
+    const sourceMeta = Array.isArray(planArg.meta) ? planArg.meta : null;
+    const totalItems = planArg.items.length;
+    const itemAligned = sourceMeta !== null && (
+      (sourceMeta.length >= totalItems && sourceMeta.length < declaredPackedInstances)
+      || (sourceMeta.length === totalItems && declaredPackedInstances > totalItems)
+    );
+    if (sourceMeta !== null && !itemAligned && sourceMeta.length >= declaredPackedInstances) {
+      const metaStart = start < totalItems ? Number(ranges[start * 2]) : declaredPackedInstances;
+      const lastRow = Math.min(end, totalItems);
+      const metaEnd = lastRow > start
+        ? Number(ranges[(lastRow - 1) * 2]) + Number(ranges[(lastRow - 1) * 2 + 1])
+        : metaStart;
+      for (let k = metaStart; k < metaEnd; k += 1) {
+        meta.push(sourceMeta[k] === undefined && itemCount > 0 ? items[0] : sourceMeta[k]);
       }
     } else {
       for (let i = 0; i < itemCount; i += 1) {
+        const srcIndex = start + i;
+        const owner = sourceMeta !== null && srcIndex < sourceMeta.length && sourceMeta[srcIndex] !== undefined
+          ? sourceMeta[srcIndex]
+          : items[i];
         const ct = slicedRanges[i * 2 + 1];
-        for (let j = 0; j < ct; j += 1) meta.push(items[i]);
+        for (let j = 0; j < ct; j += 1) meta.push(owner);
       }
     }
     plan.meta = meta;
@@ -578,9 +592,7 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
       || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
     );
     if (metaAligned) {
-      plan.meta = slicedRanges
-        ? planArg.meta.slice(Number(ranges[start * 2]), Number(ranges[start * 2]) + itemCount)
-        : planArg.meta.slice(start, end);
+      plan.meta = planArg.meta.slice(start, end);
     } else {
       delete plan.meta;
     }
