@@ -658,6 +658,20 @@ test('installOn wires both constructors and uninstall restores previous values',
   shim.dispose();
 });
 
+test('installOn fails closed and rolls back atomically when any target global cannot be wired', () => {
+  const { shim } = makeShim();
+  const prevAC = function PrevAC() {};
+  const win = { AudioContext: prevAC };
+  Object.defineProperty(win, 'Audio', {
+    value: function LockedAudio() {}, writable: false, configurable: false,
+  });
+  assert.throws(() => shim.installOn(win), hasCode(CODES.INVALID_WINDOW));
+  assert.equal(win.AudioContext, prevAC);
+  assert.equal('webkitAudioContext' in win, false);
+  assert.equal(shim.diagnostics().installed, false);
+  shim.dispose();
+});
+
 test('dispose closes contexts, is idempotent, and blocks new contexts', async () => {
   const { shim } = makeShim();
   const ctx = new shim.AudioContext();

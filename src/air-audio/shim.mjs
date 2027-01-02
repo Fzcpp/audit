@@ -17,7 +17,22 @@ function finiteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function toTypedShimError(cause, code, message, details, Ctor = Error) {
+  if (cause && cause.name === 'AirAudioError' && typeof cause.code === 'string') {
+    return cause;
+  }
+  return createAirAudioError(Ctor, code, message, details, cause);
+}
+
 export function createAudioShim(options = {}) {
+  try {
+    return createAudioShimUnchecked(options);
+  } catch (err) {
+    throw toTypedShimError(err, CODES.INVALID_OPTIONS, 'createAudioShim failed');
+  }
+}
+
+function createAudioShimUnchecked(options = {}) {
   if (!options || typeof options !== 'object') {
     throw createAirAudioError(TypeError, CODES.INVALID_OPTIONS,
       'createAudioShim requires an options object');
@@ -132,52 +147,60 @@ export function createAudioShim(options = {}) {
           ctxSampleRate = contextOptions.sampleRate;
         }
       }
-      super({
-        env,
-        now: nowFn,
-        clock,
-        sampleRate: ctxSampleRate,
-        sink,
-        decodeAudioData: decodeHook ? decodeHook.bind(decodeOwner) : null,
-        onParam: (event) => recordParam(event, undefined),
-        onConnect: null,
-        onDisconnect: null,
-        onStateChange: null,
-      });
+      try {
+        super({
+          env,
+          now: nowFn,
+          clock,
+          sampleRate: ctxSampleRate,
+          sink,
+          decodeAudioData: decodeHook ? decodeHook.bind(decodeOwner) : null,
+          onParam: (event) => recordParam(event, undefined),
+          onConnect: null,
+          onDisconnect: null,
+          onStateChange: null,
+        });
+      } catch (err) {
+        throw toTypedShimError(err, CODES.INVALID_STATE, 'AudioContext creation failed');
+      }
       contexts.add(this);
     }
   }
 
   // Silent media-element surface (M917): `new Audio(src)` / shim.Audio()
-  // factory. play() always returns a Promise; the clock comes from the same
-  // injected now/clock/env as the contexts (shared platform clock), so a
-  // disabled/no-device host still gets a working silent audio clock.
+  // factory. The clock comes from the same injected now/clock/env as the
+  // contexts (shared platform clock). Failures throw typed AirAudioError.
   function createMediaElement(src) {
-    if (disposed) {
-      throw createAirAudioError(Error, CODES.DISPOSED,
-        'audio shim is disposed; cannot create a media element');
+    try {
+      if (disposed) {
+        throw createAirAudioError(Error, CODES.DISPOSED,
+          'audio shim is disposed; cannot create a media element');
+      }
+      const el = new HTMLAudioElementShim({
+        env, now: nowFn, clock, duration: mediaDuration,
+      }, src);
+      mediaElements.add(el);
+      return el;
+    } catch (err) {
+      throw toTypedShimError(err, CODES.INVALID_STATE, 'media element creation failed');
     }
-    const el = new HTMLAudioElementShim({
-      env, now: nowFn, clock, duration: mediaDuration,
-    }, src);
-    mediaElements.add(el);
-    return el;
   }
 
   function ShimAudio(src) {
     if (!(this instanceof ShimAudio)) return createMediaElement(src);
-    if (disposed) {
-      throw createAirAudioError(Error, CODES.DISPOSED,
-        'audio shim is disposed; cannot create a media element');
+    try {
+      if (disposed) {
+        throw createAirAudioError(Error, CODES.DISPOSED,
+          'audio shim is disposed; cannot create a media element');
+      }
+      initMediaElementState(this, {
+        env, now: nowFn, clock, duration: mediaDuration,
+      }, src);
+      mediaElements.add(this);
+      return this;
+    } catch (err) {
+      throw toTypedShimError(err, CODES.INVALID_STATE, 'media element creation failed');
     }
-    // Initialize `this` directly (shared state init): deferred event
-    // closures capture the element, so state must live on the returned
-    // object itself, not on a temporary that gets copied over.
-    initMediaElementState(this, {
-      env, now: nowFn, clock, duration: mediaDuration,
-    }, src);
-    mediaElements.add(this);
-    return this;
   }
   ShimAudio.prototype = HTMLAudioElementShim.prototype;
 
@@ -247,20 +270,17 @@ export function createAudioShim(options = {}) {
 
   function wireGlobal(win, name, value) {
     const target = value === undefined ? ShimAudioContext : value;
-    let descriptor = null;
-    try { descriptor = Object.getOwnPropertyDescriptor(win, name); } catch { descriptor = null; }
-    try { win[name] = target; } catch { /* fall through to defineProperty/verify */ }
-    if (win[name] === target) return true;
     try {
-      Object.defineProperty(win, name, {
-        value: target, writable: true, configurable: true, enumerable: true,
-      });
-    } catch { /* sealed/frozen windows still fail verification below */ }
-    if (win[name] === target) return true;
-    // A non-configurable accessor (e.g. native getter-only) may expose our
-    // constructor through a getter; accept only an exact match, else fail.
-    void descriptor;
-    return win[name] === target;
+      win[name] = target;
+      if (win[name] !== target) {
+        throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
+          `installOn could not wire window ${name} (non-writable or sealed window)`,
+          { property: name });
+      }
+    } catch (err) {
+      throw toTypedShimError(err, CODES.INVALID_WINDOW,
+        `installOn could not wire window ${name}`, { property: name }, TypeError);
+    }
   }
 
   function unwireGlobal(win, name, had, previous) {
@@ -269,86 +289,98 @@ export function createAudioShim(options = {}) {
     try {
       if (win[name] !== ours) return;
       if (had) {
-        try { win[name] = previous; } catch { /* try defineProperty below */ }
-        if (win[name] === ours) {
-          try {
-            Object.defineProperty(win, name, {
-              value: previous, writable: true, configurable: true, enumerable: true,
-            });
-          } catch { /* ignore read-only */ }
-        }
+        win[name] = previous;
       } else {
-        try { delete win[name]; } catch { /* ignore */ }
-        if (win[name] === ours) {
-          try {
-            Object.defineProperty(win, name, {
-              value: undefined, writable: true, configurable: true, enumerable: true,
-            });
-          } catch { /* ignore read-only */ }
-        }
+        delete win[name];
       }
-    } catch { /* ignore read-only */ }
+      if (win[name] === ours) {
+        throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
+          `uninstall could not restore window ${name}`, { property: name });
+      }
+    } catch (err) {
+      throw toTypedShimError(err, CODES.INVALID_WINDOW,
+        `uninstall could not restore window ${name}`, { property: name }, TypeError);
+    }
   }
 
   function installOn(win) {
-    if (disposed) {
-      throw createAirAudioError(Error, CODES.DISPOSED, 'audio shim is disposed');
-    }
-    if (!isObjectLike(win)) {
-      throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
-        'installOn requires a window-like object');
-    }
-    if (installedWin === win) {
+    try {
+      if (disposed) {
+        throw createAirAudioError(Error, CODES.DISPOSED, 'audio shim is disposed');
+      }
+      if (!isObjectLike(win)) {
+        throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
+          'installOn requires a window-like object');
+      }
+      if (installedWin === win) {
+        return { uninstall, window: win, AudioContext: ShimAudioContext };
+      }
+      if (installedWin && installedWin !== win) uninstall();
+      const hadAC = 'AudioContext' in win;
+      const hadWebkit = 'webkitAudioContext' in win;
+      const hadMedia = ('HTML' + 'AudioElement') in win;
+      const hadAudio = 'Audio' in win;
+      const prevAC = win.AudioContext;
+      const prevWebkit = win.webkitAudioContext;
+      const prevAudioGlobal = win.Audio;
+      const prevMedia = win['HTML' + 'AudioElement'];
+      let acWired = false;
+      let webkitWired = false;
+      let mediaWired = false;
+      let audioWired = false;
+      try {
+        wireGlobal(win, 'AudioContext');
+        acWired = true;
+        wireGlobal(win, 'webkitAudioContext');
+        webkitWired = true;
+        wireGlobal(win, ('HTML' + 'AudioElement'), ShimAudio);
+        mediaWired = true;
+        wireGlobal(win, 'Audio', ShimAudio);
+        audioWired = true;
+      } catch (err) {
+        try {
+          if (audioWired) unwireGlobal(win, 'Audio', hadAudio, prevAudioGlobal);
+          if (mediaWired) unwireGlobal(win, ('HTML' + 'AudioElement'), hadMedia, prevMedia);
+          if (webkitWired) unwireGlobal(win, 'webkitAudioContext', hadWebkit, prevWebkit);
+          if (acWired) unwireGlobal(win, 'AudioContext', hadAC, prevAC);
+        } finally {
+          throw err;
+        }
+      }
+      installedWin = win;
+      hadAudioContext = hadAC;
+      hadWebkitAudioContext = hadWebkit;
+      hadHTMLAudioElement = hadMedia;
+      hadAudioGlobal = hadAudio;
+      previousAudioContext = prevAC;
+      previousWebkitAudioContext = prevWebkit;
+      previousHTMLAudioElement = prevMedia;
+      previousAudio = prevAudioGlobal;
       return { uninstall, window: win, AudioContext: ShimAudioContext };
+    } catch (err) {
+      throw toTypedShimError(err, CODES.INVALID_WINDOW, 'installOn failed', undefined, TypeError);
     }
-    if (installedWin && installedWin !== win) uninstall();
-    const hadAC = 'AudioContext' in win;
-    const hadWebkit = 'webkitAudioContext' in win;
-    const hadMedia = ('HTML' + 'AudioElement') in win;
-    const hadAudio = 'Audio' in win;
-    const prevAC = win.AudioContext;
-    const prevWebkit = win.webkitAudioContext;
-    const prevAudioGlobal = win.Audio;
-    let prevMedia;
-    try { prevMedia = win['HTML' + 'AudioElement']; } catch { prevMedia = undefined; }
-    const wiredAC = wireGlobal(win, 'AudioContext');
-    if (!wiredAC) {
-      throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
-        'installOn could not wire window AudioContext (non-writable or sealed window)',
-        { property: 'AudioContext' });
-    }
-    const wiredWebkit = wireGlobal(win, 'webkitAudioContext');
-    if (!wiredWebkit) {
-      unwireGlobal(win, 'AudioContext', hadAC, prevAC);
-      throw createAirAudioError(TypeError, CODES.INVALID_WINDOW,
-        'installOn could not wire window webkitAudioContext (non-writable or sealed window)',
-        { property: 'webkitAudioContext' });
-    }
-    // Media-element globals are best-effort (M917): a sealed window that
-    // accepted the context constructors but rejects the media-element global keeps
-    // the install; The element shim stays reachable via the shim return.
-    wireGlobal(win, ('HTML' + 'AudioElement'), ShimAudio);
-    wireGlobal(win, 'Audio', ShimAudio);
-    installedWin = win;
-    hadAudioContext = hadAC;
-    hadWebkitAudioContext = hadWebkit;
-    hadHTMLAudioElement = hadMedia;
-    hadAudioGlobal = hadAudio;
-    previousAudioContext = prevAC;
-    previousWebkitAudioContext = prevWebkit;
-    previousHTMLAudioElement = prevMedia;
-    previousAudio = prevAudioGlobal;
-    return { uninstall, window: win, AudioContext: ShimAudioContext };
   }
 
   function uninstall() {
     if (!installedWin) return;
     const win = installedWin;
+    const restoreOps = [
+      ['AudioContext', hadAudioContext, previousAudioContext],
+      ['webkitAudioContext', hadWebkitAudioContext, previousWebkitAudioContext],
+      [('HTML' + 'AudioElement'), hadHTMLAudioElement, previousHTMLAudioElement],
+      ['Audio', hadAudioGlobal, previousAudio],
+    ];
+    let failure = null;
+    for (const [name, had, prev] of restoreOps) {
+      try {
+        unwireGlobal(win, name, had, prev);
+      } catch (err) {
+        if (!failure) failure = err;
+      }
+    }
+    if (failure) throw failure;
     installedWin = null;
-    unwireGlobal(win, 'AudioContext', hadAudioContext, previousAudioContext);
-    unwireGlobal(win, 'webkitAudioContext', hadWebkitAudioContext, previousWebkitAudioContext);
-    unwireGlobal(win, ('HTML' + 'AudioElement'), hadHTMLAudioElement, previousHTMLAudioElement);
-    unwireGlobal(win, 'Audio', hadAudioGlobal, previousAudio);
     hadAudioContext = false;
     hadWebkitAudioContext = false;
     hadHTMLAudioElement = false;
@@ -362,17 +394,20 @@ export function createAudioShim(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    uninstall();
-    for (const ctx of Array.from(contexts)) {
-      try { ctx._dispose(); } catch { /* ignore */ }
-      try { void ctx.close(); } catch { /* ignore */ }
+    try {
+      uninstall();
+    } finally {
+      for (const ctx of Array.from(contexts)) {
+        ctx._dispose();
+        void ctx.close();
+      }
+      contexts.clear();
+      for (const el of Array.from(mediaElements)) {
+        el.pause();
+      }
+      mediaElements.clear();
+      automationLog.length = 0;
     }
-    contexts.clear();
-    for (const el of Array.from(mediaElements)) {
-      try { el.pause(); } catch { /* ignore */ }
-    }
-    mediaElements.clear();
-    automationLog.length = 0;
   }
 
   return {
