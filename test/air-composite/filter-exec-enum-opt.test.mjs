@@ -207,6 +207,7 @@ const SCENARIOS = [
   },
   {
     name: 'dual-kawase blur with drop-shadows and elliptical radii',
+    factory: { levels: 2 },
     steps: [
       {
         kind: 'composite',
