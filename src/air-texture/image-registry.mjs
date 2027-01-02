@@ -15,9 +15,9 @@
 // never degrade silently: they surface typed ImageRegistryError with code and
 // cause through rejection or synchronous throw. A settled load failure is
 // sticky (both load() and acquire() reject with the recorded error until
-// registerResource() explicitly replaces the descriptor). Texture cleanup
-// during settle/teardown runs to completion for every owned handle and then
-// surfaces the first release failure as a typed error.
+// registerResource() explicitly replaces the descriptor). Release failures
+// surface immediately as a typed ImageRegistryError with cause; releaseAll()
+// still clears the registry and invalidates in-flight loads before throwing.
 // M774: registerResource replacement unaccounts the previous texture before
 // its (propagating) host release, so a throwing release still replaces the
 // entry instead of leaving the old ready texture registered under the new
@@ -116,10 +116,11 @@ function trackedRead(gl, kind, arg) {
         gp: gl.getParameter,
         at: gl.activeTexture,
         bt: gl.bindTexture,
+        ps: gl.pixelStorei,
       });
       return value;
     }
-    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
+    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt || gl.pixelStorei !== sig.ps) {
       TRACKED_READ_SIG.set(gl, null);
       return undefined;
     }
@@ -172,12 +173,8 @@ function isObjectLike(value) {
 }
 
 function safeErrorCode(err) {
-  try {
-    const rawCode = err !== null && err !== undefined ? err.code : undefined;
-    return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
-  } catch (_codeError) {
-    return 'UNKNOWN';
-  }
+  const rawCode = err !== null && err !== undefined && (typeof err === 'object' || typeof err === 'function') ? err.code : undefined;
+  return typeof rawCode === 'string' && rawCode ? rawCode : 'UNKNOWN';
 }
 
 const STALE_LOAD_CODE = 'ERR_AIR_TEXTURE_STALE_LOAD';
@@ -203,11 +200,10 @@ function isNearestHint(value) {
 }
 
 function describeValue(value) {
-  // Error-message formatting must never throw on its own (M861).
   try {
     return String(value);
-  } catch (_describeError) {
-    return '<unreadable>';
+  } catch (err) {
+    throw new ImageRegistryError('image-registry: value stringification failed', 'ERR_AIR_TEXTURE_DESCRIBE_VALUE', err);
   }
 }
 
@@ -826,17 +822,21 @@ export function createImageRegistry(options = {}) {
         return texId;
       } catch (err) {
         loadErrorCount += 1;
-        let releaseError = null;
-        if (texId !== null && texId !== undefined) {
+        const failedTexId = texId;
+        texId = null;
+        if (failedTexId !== null && failedTexId !== undefined) {
           try {
-            releaseTextureStrict(texId);
+            releaseTextureStrict(failedTexId);
           } catch (releaseErr) {
-            releaseError = toRegistryError(releaseErr, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry: failed-load texture release failed');
-          } finally {
-            texId = null;
+            const wrapped = toRegistryError(releaseErr, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry: failed-load texture release failed');
+            if (resources.get(resourceId) === entry) {
+              entry.state = 'error';
+              entry.error = wrapped;
+            }
+            throw wrapped;
           }
         }
-        const settled = releaseError || (err ? err : new Error('image-registry.load: decoder or texture creation threw a falsy value'));
+        const settled = err ? err : new Error('image-registry.load: decoder or texture creation threw a falsy value');
         if (resources.get(resourceId) === entry) {
           entry.state = 'error';
           entry.error = settled;
@@ -912,23 +912,24 @@ export function createImageRegistry(options = {}) {
   function releaseAll() {
     generation += 1;
     releaseCount += resources.size;
-    let firstError = null;
-    for (const entry of resources.values()) {
-      if (entry.texId !== undefined && entry.texId !== null) {
-        const id = entry.texId;
-        entry.texId = null;
-        try {
-          releaseTextureStrict(id);
-        } catch (err) {
-          if (!firstError) firstError = err;
+    try {
+      for (const entry of resources.values()) {
+        if (entry.texId !== undefined && entry.texId !== null) {
+          const id = entry.texId;
+          entry.texId = null;
+          try {
+            releaseTextureStrict(id);
+          } catch (err) {
+            throw toRegistryError(err, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry.releaseAll: texture release failed');
+          }
         }
       }
-      entry.holds = 0;
-      entry.generation += 1;
-    }
-    resources.clear();
-    if (firstError) {
-      throw toRegistryError(firstError, 'ERR_AIR_TEXTURE_RELEASE_FAILED', 'image-registry.releaseAll: texture release failed');
+    } finally {
+      for (const entry of resources.values()) {
+        entry.holds = 0;
+        entry.generation += 1;
+      }
+      resources.clear();
     }
   }
 
