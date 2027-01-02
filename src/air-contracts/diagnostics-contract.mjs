@@ -54,8 +54,38 @@ export const TIMING_REQUIRED_FIELDS = Object.freeze([
 
 export const RENDERED_RUN_KINDS = Object.freeze(['box', 'text', 'image']);
 
-function isPlainObjectLike(v) {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
+const DIAGNOSTICS_ERROR_CODES = Object.freeze({
+  READ_FAILED: 'ERR_DIAGNOSTICS_READ_FAILED',
+  HAS_OWN_FAILED: 'ERR_DIAGNOSTICS_HAS_OWN_FAILED',
+  HAS_FAILED: 'ERR_DIAGNOSTICS_HAS_FAILED',
+  INSPECT_FAILED: 'ERR_DIAGNOSTICS_INSPECT_FAILED',
+});
+
+class DiagnosticsContractError extends Error {
+  constructor(message, code, cause, details) {
+    super(message);
+    this.name = 'DiagnosticsContractError';
+    this.code = code;
+    this.cause = cause;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+function isArrayChecked(value, path) {
+  try {
+    return Array.isArray(value);
+  } catch (err) {
+    throw new DiagnosticsContractError(
+      `failed to inspect array type for ${path}`,
+      DIAGNOSTICS_ERROR_CODES.INSPECT_FAILED,
+      err,
+      { field: path, operation: 'Array.isArray' },
+    );
+  }
+}
+
+function isPlainObjectLike(v, path) {
+  return v !== null && typeof v === 'object' && !isArrayChecked(v, path);
 }
 
 function isNonNegInt(v) {
@@ -66,96 +96,82 @@ function isNullableNonNegNumber(v) {
   return v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
 }
 
-const READ_FAILED = Symbol('diagnostics-contract:read-failed');
-
-function safeRead(obj, key) {
+function readProperty(obj, key, path) {
   try {
     return obj[key];
-  } catch {
-    return READ_FAILED;
+  } catch (err) {
+    throw new DiagnosticsContractError(
+      `failed to read diagnostics field ${path}`,
+      DIAGNOSTICS_ERROR_CODES.READ_FAILED,
+      err,
+      { field: path, operation: 'get' },
+    );
   }
 }
 
-function safeHasOwn(obj, key) {
+function hasOwnField(obj, key, path) {
   try {
     return Object.prototype.hasOwnProperty.call(obj, key);
-  } catch {
-    return false;
+  } catch (err) {
+    throw new DiagnosticsContractError(
+      `failed to inspect own diagnostics field ${path}`,
+      DIAGNOSTICS_ERROR_CODES.HAS_OWN_FAILED,
+      err,
+      { field: path, operation: 'hasOwnProperty' },
+    );
   }
 }
 
-function safeHas(obj, key) {
+function hasField(obj, key, path) {
   try {
     return key in obj;
-  } catch {
-    return false;
-  }
-}
-
-function safeArrayRead(arr, index) {
-  try {
-    return arr[index];
-  } catch {
-    return READ_FAILED;
-  }
-}
-
-function safeArrayLength(arr) {
-  try {
-    return arr.length;
-  } catch {
-    return READ_FAILED;
-  }
-}
-
-function isArrayGuarded(v) {
-  try {
-    return Array.isArray(v);
-  } catch {
-    return false;
-  }
-}
-
-function isObjectGuarded(v) {
-  try {
-    return v !== null && typeof v === 'object' && !Array.isArray(v);
-  } catch {
-    return false;
+  } catch (err) {
+    throw new DiagnosticsContractError(
+      `failed to check diagnostics field ${path}`,
+      DIAGNOSTICS_ERROR_CODES.HAS_FAILED,
+      err,
+      { field: path, operation: 'in' },
+    );
   }
 }
 
 function describeValue(v) {
-  if (v === READ_FAILED) return 'unreadable value';
   if (typeof v === 'string') return JSON.stringify(v);
   if (typeof v === 'bigint') return `${v.toString()}n`;
   if (typeof v === 'symbol') return v.toString();
   if (typeof v === 'function') return '[function]';
-  if (v !== null && typeof v === 'object') return Array.isArray(v) ? '[array]' : '[object]';
+  if (v !== null && typeof v === 'object') return isArrayChecked(v, 'engine') ? '[array]' : '[object]';
   try {
     const s = JSON.stringify(v);
     return s === undefined ? String(v) : s;
-  } catch {
-    return '[unserializable]';
+  } catch (err) {
+    throw new DiagnosticsContractError(
+      'failed to serialize diagnostics value description',
+      DIAGNOSTICS_ERROR_CODES.INSPECT_FAILED,
+      err,
+    );
   }
 }
 
 /**
- * 纯函数：校验 window.__audit 诊断快照。永不抛错——抛错的 getter / 代理、
- * BigInt 或循环引用等敌意输入一律转为结构化校验错误（绝不以异常冒充失败）。
+ * 纯函数：校验 window.__audit 诊断快照。
+ * 非异常性的字段缺失或类型不符（含 BigInt、循环引用、Symbol、非法数值等）返回结构化 `{ ok:false, errors }`；
+ * 抛错的 getter、Proxy 陷阱异常、已撤销 Proxy 等内部/宿主异常按 ADR-037/038 fail-closed 抛带 `code`、`cause`
+ * 与 `details.field` 的 DiagnosticsContractError，绝不吞错伪装为普通校验失败或放行。
  * @param {any} snap
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateDiagnosticsSnapshot(snap) {
   const errors = [];
-  if (!isObjectGuarded(snap)) {
+  if (!isPlainObjectLike(snap, 'snapshot')) {
     return { ok: false, errors: ['snapshot must be a non-null object'] };
   }
 
   const fields = {};
   for (const key of DIAGNOSTIC_REQUIRED_FIELDS) {
-    const value = safeRead(snap, key);
+    const value = readProperty(snap, key, key);
     fields[key] = value;
-    if (!safeHasOwn(snap, key) || value === undefined || value === READ_FAILED) {
+    if (!hasOwnField(snap, key, key) || value === undefined) {
       errors.push(`missing required field: ${key}`);
     }
   }
@@ -173,71 +189,73 @@ export function validateDiagnosticsSnapshot(snap) {
     }
   }
 
-  if (!isObjectGuarded(fields.nonBlankSample)) {
+  if (!isPlainObjectLike(fields.nonBlankSample, 'nonBlankSample')) {
     errors.push('nonBlankSample must be an object');
   } else {
-    const r = safeRead(fields.nonBlankSample, 'alphaPixelRatio');
+    const r = readProperty(fields.nonBlankSample, 'alphaPixelRatio', 'nonBlankSample.alphaPixelRatio');
     if (typeof r !== 'number' || !Number.isFinite(r) || r < 0 || r > 1) {
       errors.push('nonBlankSample.alphaPixelRatio must be a finite number in [0, 1]');
     }
   }
 
-  if (!isArrayGuarded(fields.renderedRuns)) {
+  if (!isArrayChecked(fields.renderedRuns, 'renderedRuns')) {
     errors.push('renderedRuns must be an array');
   } else {
-    const runsLength = safeArrayLength(fields.renderedRuns);
+    const runsLength = readProperty(fields.renderedRuns, 'length', 'renderedRuns.length');
     if (!Number.isInteger(runsLength) || runsLength < 0) {
       errors.push('renderedRuns must be an array');
     } else {
       for (let i = 0; i < runsLength; i++) {
-        const run = safeArrayRead(fields.renderedRuns, i);
-        if (!isObjectGuarded(run)) {
-          errors.push(`renderedRuns[${i}] must be an object`);
+        const runPath = `renderedRuns[${i}]`;
+        const run = readProperty(fields.renderedRuns, i, runPath);
+        if (!isPlainObjectLike(run, runPath)) {
+          errors.push(`${runPath} must be an object`);
           continue;
         }
-        const kind = safeRead(run, 'kind');
+        const kind = readProperty(run, 'kind', `${runPath}.kind`);
         if (!RENDERED_RUN_KINDS.includes(kind)) {
-          errors.push(`renderedRuns[${i}].kind must be "box"|"text"|"image"`);
+          errors.push(`${runPath}.kind must be "box"|"text"|"image"`);
         }
-        const rect = safeRead(run, 'rect');
-        if (!isArrayGuarded(rect) || safeArrayLength(rect) !== 4) {
-          errors.push(`renderedRuns[${i}].rect must be [x, y, w, h] of 4 finite numbers`);
+        const rect = readProperty(run, 'rect', `${runPath}.rect`);
+        if (!isArrayChecked(rect, `${runPath}.rect`) || readProperty(rect, 'length', `${runPath}.rect.length`) !== 4) {
+          errors.push(`${runPath}.rect must be [x, y, w, h] of 4 finite numbers`);
         } else {
           let rectOk = true;
           for (let j = 0; j < 4; j++) {
-            const n = safeArrayRead(rect, j);
+            const n = readProperty(rect, j, `${runPath}.rect[${j}]`);
             if (typeof n !== 'number' || !Number.isFinite(n)) {
               rectOk = false;
               break;
             }
           }
           if (!rectOk) {
-            errors.push(`renderedRuns[${i}].rect must be [x, y, w, h] of 4 finite numbers`);
+            errors.push(`${runPath}.rect must be [x, y, w, h] of 4 finite numbers`);
           }
         }
-        const text = safeRead(run, 'text');
+        const text = readProperty(run, 'text', `${runPath}.text`);
         if (text !== undefined && typeof text !== 'string') {
-          errors.push(`renderedRuns[${i}].text must be a string when present`);
+          errors.push(`${runPath}.text must be a string when present`);
         }
-        if (!isNonNegInt(safeRead(run, 'instanceIndex'))) {
-          errors.push(`renderedRuns[${i}].instanceIndex must be an integer >= 0`);
+        if (!isNonNegInt(readProperty(run, 'instanceIndex', `${runPath}.instanceIndex`))) {
+          errors.push(`${runPath}.instanceIndex must be an integer >= 0`);
         }
-        if (safeHas(run, 'occluded')) {
-          errors.push(`renderedRuns[${i}] must not carry self-reported 'occluded' (gates compute occlusion independently)`);
+        if (hasField(run, 'occluded', `${runPath}.occluded`)) {
+          errors.push(`${runPath} must not carry self-reported 'occluded' (gates compute occlusion independently)`);
         }
       }
     }
   }
 
-  if (!isObjectGuarded(fields.lastFrame)) {
+  if (!isPlainObjectLike(fields.lastFrame, 'lastFrame')) {
     errors.push('lastFrame must be an object');
   } else {
     const lastFrame = fields.lastFrame;
     const lastFrameFields = {};
     for (const key of LAST_FRAME_REQUIRED_FIELDS) {
-      const value = safeRead(lastFrame, key);
+      const path = `lastFrame.${key}`;
+      const value = readProperty(lastFrame, key, path);
       lastFrameFields[key] = value;
-      if (!safeHasOwn(lastFrame, key) || value === undefined || value === READ_FAILED) {
+      if (!hasOwnField(lastFrame, key, path) || value === undefined) {
         errors.push(`lastFrame.${key} must be present (use null when unmeasured, never omit)`);
       }
     }
@@ -253,13 +271,14 @@ export function validateDiagnosticsSnapshot(snap) {
     }
   }
 
-  if (!isObjectGuarded(fields.timing)) {
+  if (!isPlainObjectLike(fields.timing, 'timing')) {
     errors.push('timing must be an object');
   } else {
     const timing = fields.timing;
     for (const key of TIMING_REQUIRED_FIELDS) {
-      const value = safeRead(timing, key);
-      if (!safeHasOwn(timing, key) || !isNullableNonNegNumber(value)) {
+      const path = `timing.${key}`;
+      const value = readProperty(timing, key, path);
+      if (!hasOwnField(timing, key, path) || !isNullableNonNegNumber(value)) {
         errors.push(`timing.${key} must be present and either null or a finite number >= 0`);
       }
     }
