@@ -240,19 +240,31 @@ function enumOf(gl, key) {
   return readEnumDirectly(gl, key);
 }
 
-function callIf(gl, method, a, b, c, d) {
-  if (!gl) return undefined;
+function call1(gl, method, a) {
   const fn = gl[method];
-  if (typeof fn !== 'function') return undefined;
-  switch (arguments.length) {
-    case 2: return fn.call(gl);
-    case 3: return fn.call(gl, a);
-    case 4: return fn.call(gl, a, b);
-    case 5: return fn.call(gl, a, b, c);
-    case 6: return fn.call(gl, a, b, c, d);
-    default: return fn.apply(gl, Array.prototype.slice.call(arguments, 2));
-  }
+  if (typeof fn === 'function') return fn.call(gl, a);
+  return undefined;
 }
+
+function call2(gl, method, a, b) {
+  const fn = gl[method];
+  if (typeof fn === 'function') return fn.call(gl, a, b);
+  return undefined;
+}
+
+function call3(gl, method, a, b, c) {
+  const fn = gl[method];
+  if (typeof fn === 'function') return fn.call(gl, a, b, c);
+  return undefined;
+}
+
+function call4(gl, method, a, b, c, d) {
+  const fn = gl[method];
+  if (typeof fn === 'function') return fn.call(gl, a, b, c, d);
+  return undefined;
+}
+
+const NOOP_RESTORE = function restore() {};
 
 function safeGetParameter(gl, pname) {
   if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
@@ -596,32 +608,32 @@ function releaseSnapshot(pool, slot) {
 
 function setCapability(gl, key, enabled) {
   const pname = enumOf(gl, key);
-  if (enabled) callIf(gl, 'enable', pname);
-  else callIf(gl, 'disable', pname);
+  if (enabled) call1(gl, 'enable', pname);
+  else call1(gl, 'disable', pname);
 }
 
 function restoreGlState(gl, snap) {
-  callIf(gl, 'colorMask', snap.colorMask[0], snap.colorMask[1], snap.colorMask[2], snap.colorMask[3]);
+  call4(gl, 'colorMask', snap.colorMask[0], snap.colorMask[1], snap.colorMask[2], snap.colorMask[3]);
   setCapability(gl, 'STENCIL_TEST', snap.stencilTest);
   setCapability(gl, 'DEPTH_TEST', snap.depthTest);
   setCapability(gl, 'BLEND', snap.blend);
   setCapability(gl, 'CULL_FACE', snap.cullFace);
-  callIf(gl, 'stencilMask', snap.stencilWriteMask);
-  callIf(gl, 'stencilFunc', snap.stencilFunc.func, snap.stencilFunc.ref, snap.stencilFunc.mask);
-  callIf(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
+  call1(gl, 'stencilMask', snap.stencilWriteMask);
+  call3(gl, 'stencilFunc', snap.stencilFunc.func, snap.stencilFunc.ref, snap.stencilFunc.mask);
+  call3(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
   if (snap.stencilBack) {
     const back = enumOf(gl, 'BACK');
     if (typeof gl.stencilFuncSeparate === 'function') {
-      callIf(gl, 'stencilFuncSeparate', back, snap.stencilBack.func.func, snap.stencilBack.func.ref, snap.stencilBack.func.mask);
+      call4(gl, 'stencilFuncSeparate', back, snap.stencilBack.func.func, snap.stencilBack.func.ref, snap.stencilBack.func.mask);
     }
     if (typeof gl.stencilMaskSeparate === 'function') {
-      callIf(gl, 'stencilMaskSeparate', back, snap.stencilBack.writeMask);
+      call2(gl, 'stencilMaskSeparate', back, snap.stencilBack.writeMask);
     }
     if (typeof gl.stencilOpSeparate === 'function') {
-      callIf(gl, 'stencilOpSeparate', back, snap.stencilBack.op.sfail, snap.stencilBack.op.dpfail, snap.stencilBack.op.dppass);
+      call4(gl, 'stencilOpSeparate', back, snap.stencilBack.op.sfail, snap.stencilBack.op.dpfail, snap.stencilBack.op.dppass);
     }
   }
-  if (snap.scissorBox) callIf(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
+  if (snap.scissorBox) call4(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
   setCapability(gl, 'SCISSOR_TEST', snap.scissorTest);
 }
 
@@ -631,18 +643,18 @@ function restoreGlState(gl, snap) {
 function restoreClipTouchedState(gl, snap) {
   if (!snap) return;
   if (snap.colorMask) {
-    callIf(gl, 'colorMask', snap.colorMask[0], snap.colorMask[1], snap.colorMask[2], snap.colorMask[3]);
+    call4(gl, 'colorMask', snap.colorMask[0], snap.colorMask[1], snap.colorMask[2], snap.colorMask[3]);
   }
   if (typeof snap.stencilTest === 'boolean') setCapability(gl, 'STENCIL_TEST', snap.stencilTest);
   if (typeof snap.depthTest === 'boolean') setCapability(gl, 'DEPTH_TEST', snap.depthTest);
   if (typeof snap.blend === 'boolean') setCapability(gl, 'BLEND', snap.blend);
   if (typeof snap.cullFace === 'boolean') setCapability(gl, 'CULL_FACE', snap.cullFace);
-  if (typeof snap.stencilWriteMask === 'number') callIf(gl, 'stencilMask', snap.stencilWriteMask);
+  if (typeof snap.stencilWriteMask === 'number') call1(gl, 'stencilMask', snap.stencilWriteMask);
   if (snap.stencilFunc) {
-    callIf(gl, 'stencilFunc', snap.stencilFunc.func, snap.stencilFunc.ref, snap.stencilFunc.mask);
+    call3(gl, 'stencilFunc', snap.stencilFunc.func, snap.stencilFunc.ref, snap.stencilFunc.mask);
   }
   if (snap.stencilOp) {
-    callIf(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
+    call3(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
   }
   const back = snap.stencilBack;
   if (back) {
@@ -656,46 +668,46 @@ function restoreClipTouchedState(gl, snap) {
     if (backDiffers) {
       const backEnum = enumOf(gl, 'BACK');
       if (typeof gl.stencilFuncSeparate === 'function') {
-        callIf(gl, 'stencilFuncSeparate', backEnum, back.func.func, back.func.ref, back.func.mask);
+        call4(gl, 'stencilFuncSeparate', backEnum, back.func.func, back.func.ref, back.func.mask);
       }
       if (typeof gl.stencilMaskSeparate === 'function') {
-        callIf(gl, 'stencilMaskSeparate', backEnum, back.writeMask);
+        call2(gl, 'stencilMaskSeparate', backEnum, back.writeMask);
       }
       if (typeof gl.stencilOpSeparate === 'function') {
-        callIf(gl, 'stencilOpSeparate', backEnum, back.op.sfail, back.op.dpfail, back.op.dppass);
+        call4(gl, 'stencilOpSeparate', backEnum, back.op.sfail, back.op.dpfail, back.op.dppass);
       }
     }
   }
-  if (snap.scissorBox) callIf(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
+  if (snap.scissorBox) call4(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
   if (typeof snap.scissorTest === 'boolean') setCapability(gl, 'SCISSOR_TEST', snap.scissorTest);
 }
 
 // Mask-build state: no color writes, 2D overlay (no depth, blend, culling or scissor).
 function applyMaskBuildState(gl) {
-  callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
-  callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
-  callIf(gl, 'disable', enumOf(gl, 'BLEND'));
-  callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
-  callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-  callIf(gl, 'colorMask', false, false, false, false);
+  call1(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
+  call1(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+  call1(gl, 'disable', enumOf(gl, 'BLEND'));
+  call1(gl, 'disable', enumOf(gl, 'CULL_FACE'));
+  call1(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+  call4(gl, 'colorMask', false, false, false, false);
 }
 
 // Content state: enforce intersection of all active level bits, never write stencil.
 function applyContentOverlay(gl, activeMask) {
-  callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
-  callIf(gl, 'stencilMask', 0);
-  callIf(gl, 'stencilFunc', enumOf(gl, 'EQUAL'), activeMask, activeMask);
+  call1(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
+  call1(gl, 'stencilMask', 0);
+  call3(gl, 'stencilFunc', enumOf(gl, 'EQUAL'), activeMask, activeMask);
   const keep = enumOf(gl, 'KEEP');
-  callIf(gl, 'stencilOp', keep, keep, keep);
+  call3(gl, 'stencilOp', keep, keep, keep);
 }
 
 // Empty clip region state: every content fragment fails the stencil test, nothing paints.
 function applyEmptyContentOverlay(gl) {
-  callIf(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
-  callIf(gl, 'stencilMask', 0);
-  callIf(gl, 'stencilFunc', enumOf(gl, 'NEVER'), 0, 0xff);
+  call1(gl, 'enable', enumOf(gl, 'STENCIL_TEST'));
+  call1(gl, 'stencilMask', 0);
+  call3(gl, 'stencilFunc', enumOf(gl, 'NEVER'), 0, 0xff);
   const keep = enumOf(gl, 'KEEP');
-  callIf(gl, 'stencilOp', keep, keep, keep);
+  call3(gl, 'stencilOp', keep, keep, keep);
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1539,7 @@ export function createStencilClipStack(gl, options = {}) {
   let overflowDepth = 0;
   let emptyDepth = 0;
   let entryState = null;
+  let drawClippedFrame = null;
 
   const normalizeOptions = triangulateOverride === null ? DEFAULT_EMPTY_OPTIONS : Object.freeze({ triangulate: triangulateOverride });
 
@@ -1568,10 +1581,10 @@ export function createStencilClipStack(gl, options = {}) {
   // mask-build state; this configures stencil state, then either delegates to the
   // optional clearStencilBit hook or draws the bounding-box quad with ZERO.
   function clearBitRegion(level, bit, bounds, phase) {
-    callIf(gl, 'stencilMask', bit);
-    callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0xff);
+    call1(gl, 'stencilMask', bit);
+    call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0xff);
     const keep = enumOf(gl, 'KEEP');
-    callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'ZERO'));
+    call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'ZERO'));
     if (clearStencilBit) {
       clearStencilBit({ gl, level, bit, bounds: bounds.slice(), phase });
     } else {
@@ -1579,7 +1592,7 @@ export function createStencilClipStack(gl, options = {}) {
     }
   }
 
-  function pushNormalized(normalized) {
+  function pushNormalized(normalized, internalOnly = false) {
     const stencilLevel = stencilLevelCount;
     const depth = frames.length + 1;
     if (stencilLevel >= maxDepth) {
@@ -1605,6 +1618,7 @@ export function createStencilClipStack(gl, options = {}) {
       };
       frames.push(overflowFrame);
       overflowDepth += 1;
+      if (internalOnly) return undefined;
       return {
         mode: 'fbo-overflow',
         reason: 'clip-depth-exceeded',
@@ -1623,10 +1637,10 @@ export function createStencilClipStack(gl, options = {}) {
     try {
       applyMaskBuildState(gl);
       clearBitRegion(level, bit, normalized.bounds, 'push');
-      callIf(gl, 'stencilMask', bit);
-      callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
+      call1(gl, 'stencilMask', bit);
+      call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
       const keep = enumOf(gl, 'KEEP');
-      callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
+      call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
       if (setClipScissor) setClipScissor(normalized.bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } catch (err) {
@@ -1656,6 +1670,7 @@ export function createStencilClipStack(gl, options = {}) {
       activeMask,
     };
     frames.push(stored);
+    if (internalOnly) return undefined;
     return {
       mode: 'stencil',
       depth,
@@ -1808,7 +1823,7 @@ export function createStencilClipStack(gl, options = {}) {
         empty: false,
         mode: 'none',
         bits: [],
-        restore() {},
+        restore: NOOP_RESTORE,
       };
     }
     const mask = activeMask;
@@ -1864,7 +1879,7 @@ export function createStencilClipStack(gl, options = {}) {
         empty: false,
         mode: overflow ? 'fbo-overflow' : 'none',
         bits: [],
-        restore() {},
+        restore: NOOP_RESTORE,
       };
     }
     const bits = new Array(stencilLevelCount);
@@ -1939,14 +1954,13 @@ export function createStencilClipStack(gl, options = {}) {
     }
     const beforeState = acquireSnapshot(snapshotPool);
     captureInto(beforeState, gl);
-    const pushed = new Array(normalizedList.length);
     let pushedCount = 0;
     let result;
     let primaryError = null;
     let cleanupError = null;
     try {
       for (let i = 0; i < normalizedList.length; i += 1) {
-        pushed[pushedCount] = pushNormalized(normalizedList[i]);
+        pushNormalized(normalizedList[i], true);
         pushedCount += 1;
       }
       const descriptor = buildDescriptor();
@@ -2043,10 +2057,10 @@ export function createStencilClipStack(gl, options = {}) {
     try {
       applyMaskBuildState(gl);
       clearBitRegion(level, bit, bounds, 'push');
-      callIf(gl, 'stencilMask', bit);
-      callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
+      call1(gl, 'stencilMask', bit);
+      call3(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
       const keep = enumOf(gl, 'KEEP');
-      callIf(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
+      call3(gl, 'stencilOp', keep, keep, enumOf(gl, 'INVERT'));
       if (setClipScissor) setClipScissor(bounds.slice());
       drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
     } catch (err) {
@@ -2059,7 +2073,9 @@ export function createStencilClipStack(gl, options = {}) {
     }
     stencilLevelCount = 1;
     activeMask |= bit;
-    const stored = { mode: 'stencil', level, bit, depth: 1, bounds, activeMask };
+    const stored = drawClippedFrame || (drawClippedFrame = { mode: 'stencil', level, bit, depth: 1, bounds, activeMask });
+    stored.bounds = bounds;
+    stored.activeMask = activeMask;
     frames.push(stored);
     const keep = enumOf(gl, 'KEEP');
     const descriptor = {
@@ -2078,7 +2094,7 @@ export function createStencilClipStack(gl, options = {}) {
       empty: false,
       mode: 'stencil',
       bits: [bit],
-      restore() {},
+      restore: NOOP_RESTORE,
     };
     try {
       restoreClipTouchedState(gl, before);
