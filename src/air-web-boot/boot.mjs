@@ -5132,12 +5132,7 @@ export function createAirGameBoot(input = {}) {
     // Run this tick's single game-frame drain at the scene pass's game node. Cache reset
     // mirrors the 2D present isolation because the game pass binds its own program/VAO on the
     // shared context. External GL state is bracketed around callbacks that actually run.
-    function runGameDrain(timestamp) {
-      try {
-        splitDiagnostics.drainCallsThisDraw += 1;
-        splitDiagnostics.drainCallsTotal += 1;
-      } catch { /* diagnostics only */ }
-      const externalActive = supportsExternalGlHandoff(renderer);
+    function getGameDrainState() {
       const drainReady = Boolean(activeFrameDrain && typeof activeFrameDrain.drain === 'function');
       let drainAlreadyConsumed = true;
       if (drainReady) {
@@ -5156,7 +5151,16 @@ export function createAirGameBoot(input = {}) {
           pendingDrainCallbacks = 1;
         }
       }
-      const willRunDrainCallbacks = drainReady && !drainAlreadyConsumed && pendingDrainCallbacks > 0;
+      return { drainReady, drainAlreadyConsumed, willRunDrainCallbacks: drainReady && !drainAlreadyConsumed && pendingDrainCallbacks > 0 };
+    }
+
+    function runGameDrain(timestamp) {
+      try {
+        splitDiagnostics.drainCallsThisDraw += 1;
+        splitDiagnostics.drainCallsTotal += 1;
+      } catch { /* diagnostics only */ }
+      const externalActive = supportsExternalGlHandoff(renderer);
+      const { drainReady, drainAlreadyConsumed, willRunDrainCallbacks } = getGameDrainState();
       const webhostErrors = (boot && boot.webhost && Array.isArray(boot.webhost.errors)) ? boot.webhost.errors : null;
       const webhostErrorsBefore = webhostErrors ? webhostErrors.length : -1;
       let frameQueueErrorsBefore = -1;
@@ -5211,6 +5215,24 @@ export function createAirGameBoot(input = {}) {
     // Game scene pass: one drain per tick + the Game2DTextureNode upload/present at the
     // canvas's paint position (2D main canvas only; WebGL2 canvases draw directly on the
     // shared context during the drain).
+    function shouldPresentMainCanvas(canvas) {
+      if (!canvas) return false;
+      const kind = mainCanvasContextKind(canvas);
+      return kind === '2d'
+        || (kind === null && (presenter !== null || hasCanvasPresenterIntent()));
+    }
+
+    function shouldSkipEmptyGameDrainSplit() {
+      return !getGameDrainState().willRunDrainCallbacks && !shouldPresentMainCanvas(resolveMainCanvas());
+    }
+
+    function consumeSkippedEmptyGameDrain(timestamp) {
+      const drainState = getGameDrainState();
+      if (drainState.drainReady && !drainState.drainAlreadyConsumed) {
+        activeFrameDrain.drain(timestamp);
+      }
+    }
+
     function runGamePass(timestamp) {
       const frame = activeSceneFrame;
       if (frame && frame.gameDone) {
@@ -5227,12 +5249,7 @@ export function createAirGameBoot(input = {}) {
       }
       withViewportProxyUnbypassedCall(runGameDrain, timestamp);
       if (disposed) return;
-      const kind = mainCanvasContextKind(canvas);
-      // Game2DTextureNode: any main canvas that did not bind the shared WebGL2 context (2d
-      // context or a 2d canvas created lazily) uploads and presents here.
-      const shouldPresentCanvas = Boolean(canvas) && (kind === '2d'
-        || (kind === null && (presenter !== null || hasCanvasPresenterIntent())));
-      if (shouldPresentCanvas) {
+      if (shouldPresentMainCanvas(canvas)) {
         let uploadResult = frame && frame.uploadResult ? frame.uploadResult : null;
         if (!uploadResult) {
           try {
@@ -5411,6 +5428,12 @@ export function createAirGameBoot(input = {}) {
           return { drawCalls: 0, instanceCount: 0 };
         }
         if (!frame.gameDone) {
+          if (shouldSkipEmptyGameDrainSplit()) {
+            frame.gameDone = true;
+            consumeSkippedEmptyGameDrain(timestamp);
+            if (disposed) return { drawCalls: 0, instanceCount: 0 };
+            return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+          }
           let result;
           if (insertionRaw > 0) {
             const pre = sliceDrawPlanView(planArg, packedArg, 0, insertionRaw);
@@ -5434,6 +5457,12 @@ export function createAirGameBoot(input = {}) {
         return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
       }
       if (!frame.gameDone) {
+        if (shouldSkipEmptyGameDrainSplit()) {
+          frame.gameDone = true;
+          consumeSkippedEmptyGameDrain(timestamp);
+          if (disposed) return undefined;
+          return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+        }
         let result;
         if (insertionRaw > 0) {
           const pre = sliceDrawPlanView(planArg, packedArg, 0, insertionRaw);

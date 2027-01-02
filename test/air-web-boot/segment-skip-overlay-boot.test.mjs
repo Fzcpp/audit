@@ -374,10 +374,10 @@ test('seg-skip-overlay: a fresh tick with a new plan never inherits the previous
     events.length = 0;
     boot.render(32);
     draws = drawnLabels(events);
-    assert.deepEqual(draws[0], ['body-bg', 'veil0'], 'tick 2: segment 0 prefix paints again (new frame, new plan)');
-    assert.deepEqual(draws[1], ['menu-overlay'], 'tick 2: overlay paints again in segment 0 suffix');
-    assert.equal(draws[2][0], 'ui3', 'tick 2: segment 1 draws its own items');
-    assert.equal(draws[2].length, 221, 'tick 2: items [3..224) draw on segment 1');
+    assert.deepEqual(draws[0], ['body-bg', 'veil0', 'menu-overlay'], 'tick 2: empty drain draws segment 0 whole without pre/post split');
+    assert.equal(draws.length, 2, 'tick 2: unsplit segment 0 + segment 1');
+    assert.equal(draws[1][0], 'ui3', 'tick 2: segment 1 draws its own items');
+    assert.equal(draws[1].length, 221, 'tick 2: items [3..224) draw on segment 1');
     assert.equal(labelCounts(draws).get('menu-overlay'), 1, 'tick 2: overlay drawn exactly once within the tick');
     assert.equal(draws.flat().length, 224, 'tick 2: every item drawn exactly once');
     assert.equal(boot.getDiagnostics().frames.segmentPrefixSkips, undefined, 'tick 2: no cumulative prefix skip');

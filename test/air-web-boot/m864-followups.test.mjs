@@ -74,7 +74,7 @@ function planWith(spec) {
 
 const CLIP_A = [0, 0, 100, 100];
 
-test('m864 boot split drain resets the renderer clip bookmark between prefix and suffix', async () => {
+test('m864 boot empty game drain draws unsplit and keeps clip bookmark transitions continuous', async () => {
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
   let bootRenderer = null;
@@ -161,25 +161,18 @@ test('m864 boot split drain resets the renderer clip bookmark between prefix and
 
     const result = boot.render(16);
     assert.equal(result.rendered, true);
-    // Clips [NO_CLIP][clipA][NO_CLIP] with split after index 0: the unsplit
-    // plan reports 2 transitions (NO_CLIP->clipA, clipA->NO_CLIP). The
-    // boot's split insert re-baselines the clip bookmark
-    // (_hasLastClip=false), so the suffix's first instance (clipA) re-seeds
-    // instead of being compared against the prefix tail (NO_CLIP) — the
-    // prefix->suffix transition is the one the unsplit plan counts, dropped
-    // here by design — and the split frame reports 1 (only the in-suffix
-    // clipA->NO_CLIP transition). A stale bookmark (reset deleted) compares
-    // the suffix head against the prefix tail, also counts 1 for that pair,
-    // and reports 2 — so the frozen 1 pins the re-baseline: delete the
-    // reset lines and this assertion turns red (verified r2 mutation check).
+    // Clips [NO_CLIP][clipA][NO_CLIP] with an empty game drain queue: M1095
+    // skips the empty-drain pre/post split when no callbacks will run and no
+    // canvas present is needed, so the whole plan draws in one originalDrawPlan
+    // call with no insert and no bookmark re-baseline. Like the unsplit plan it
+    // reports both transitions (NO_CLIP->clipA, clipA->NO_CLIP): clipChanges=2.
     // NOTE: clipChanges is a diagnostic stat whose value follows the live
-    // camera — the re-baseline exists so the split frame's stat does not
-    // depend on the prefix tail; pixel drawing never reads the bookmark.
+    // camera — pixel drawing never reads the bookmark.
     assert.equal(
-      bootRenderer.lastFrame.clipChanges, 1,
-      'split clipChanges pin the bookmark re-baseline at the insert (stale bookmark would report 2)',
+      bootRenderer.lastFrame.clipChanges, 2,
+      'empty-drain unsplit draw keeps continuous clip tracking (2 transitions, no insert re-baseline)',
     );
-    assert.equal(bootRenderer._hasLastClip, true, 'suffix tracking resumed after the re-baseline');
+    assert.equal(bootRenderer._hasLastClip, true, 'clip tracking ran through the unsplit tail');
     assert.deepEqual(
       [bootRenderer._lastClip[0], bootRenderer._lastClip[1], bootRenderer._lastClip[2], bootRenderer._lastClip[3]],
       NO_CLIP,
