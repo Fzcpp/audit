@@ -3304,8 +3304,24 @@ function coerceStyleWords(value) {
 }
 
 const NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX = 1024;
+const NORMALIZE_ROW_COPY_SLAB_SLOTS = 8192;
+let normalizeRowCopySlab = new ArrayBuffer(STYLE_STRIDE_U32 * 4 * NORMALIZE_ROW_COPY_SLAB_SLOTS);
+let normalizeRowCopySlabSlot = 0;
 const normalizeRowForKernelContentCache = new Map();
+let normalizeRowForKernelContentCount = 0;
 const normalizeRowForKernelIdentityCache = new WeakMap();
+
+function allocNormalizeRowCopy(src) {
+  let slot = normalizeRowCopySlabSlot;
+  if (slot >= NORMALIZE_ROW_COPY_SLAB_SLOTS) {
+    normalizeRowCopySlab = new ArrayBuffer(STYLE_STRIDE_U32 * 4 * NORMALIZE_ROW_COPY_SLAB_SLOTS);
+    slot = 0;
+  }
+  normalizeRowCopySlabSlot = slot + 1;
+  const out = new Uint32Array(normalizeRowCopySlab, slot * STYLE_STRIDE_U32 * 4, STYLE_STRIDE_U32);
+  out.set(src);
+  return out;
+}
 
 function styleRowWordsEqual128(words, snapshot) {
   for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
@@ -3358,70 +3374,98 @@ function normalizeStyleRowForKernelUncached(rawRow, nodeId) {
 }
 
 function memoizeNormalizeRowForKernel(rawRow, coreAbiVersion, nodeId) {
-  const validU32 = rawRow instanceof Uint32Array && rawRow.length === STYLE_STRIDE_U32;
-  if (validU32) {
+  if (rawRow instanceof Uint32Array && rawRow.length === STYLE_STRIDE_U32) {
     const byId = normalizeRowForKernelIdentityCache.get(rawRow);
     if (byId !== undefined && styleRowWordsEqual128(rawRow, byId.words)) {
       return {
-        row: byId.row.slice(),
+        row: allocNormalizeRowCopy(byId.row),
         original: rawRow.subarray(0),
         stripped: byId.stripped,
         revDowngraded: false,
       };
     }
+    const bucketOuter = normalizeRowForKernelContentCache.get(rawRow[1]);
+    const bucket = bucketOuter !== undefined ? bucketOuter.get(rawRow[76]) : undefined;
+    if (bucket !== undefined) {
+      for (let b = 0; b < bucket.length; b += 1) {
+        const hit = bucket[b];
+        if (styleRowWordsEqual128(rawRow, hit.words)) {
+          normalizeRowForKernelIdentityCache.set(rawRow, hit);
+          return {
+            row: allocNormalizeRowCopy(hit.row),
+            original: rawRow.subarray(0),
+            stripped: hit.stripped,
+            revDowngraded: false,
+          };
+        }
+      }
+    }
+    const original = rawRow.subarray(0);
+    const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
+    const template = { words: original.slice(), row: row.slice(), stripped };
+    insertNormalizeRowContent(rawRow[1], rawRow[76], template);
+    normalizeRowForKernelIdentityCache.set(rawRow, template);
+    return { row, original, stripped, revDowngraded: false };
   }
-  const words = validU32 ? rawRow : coerceStyleWords(rawRow);
+  const words = coerceStyleWords(rawRow);
   if (words === null) {
     return normalizeStyleRowForKernelUncached(rawRow, nodeId);
   }
   const trackIdentity = rawRow !== null && typeof rawRow === 'object';
-  if (!validU32 && trackIdentity) {
+  if (trackIdentity) {
     const byId = normalizeRowForKernelIdentityCache.get(rawRow);
     if (byId !== undefined && styleRowWordsEqual128(words, byId.words)) {
       return {
-        row: byId.row.slice(),
+        row: allocNormalizeRowCopy(byId.row),
         original: words,
         stripped: byId.stripped,
         revDowngraded: false,
       };
     }
   }
-  let h = 0x811c9dc5;
-  for (let i = 0; i < STYLE_STRIDE_U32; i += 1) {
-    h = Math.imul(h ^ words[i], 0x01000193);
+  const bucketOuter = normalizeRowForKernelContentCache.get(words[1]);
+  const bucket = bucketOuter !== undefined ? bucketOuter.get(words[76]) : undefined;
+  if (bucket !== undefined) {
+    for (let b = 0; b < bucket.length; b += 1) {
+      const hit = bucket[b];
+      if (styleRowWordsEqual128(words, hit.words)) {
+        if (trackIdentity) normalizeRowForKernelIdentityCache.set(rawRow, hit);
+        return {
+          row: allocNormalizeRowCopy(hit.row),
+          original: words,
+          stripped: hit.stripped,
+          revDowngraded: false,
+        };
+      }
+    }
   }
-  h ^= h >>> 16;
-  h = Math.imul(h, 0x85ebca6b);
-  h ^= h >>> 13;
-  h = Math.imul(h, 0xc2b2ae35);
-  h ^= h >>> 16;
-  const key = h >>> 2;
-  const hit = normalizeRowForKernelContentCache.get(key);
-  if (hit !== undefined && styleRowWordsEqual128(words, hit.words)) {
-    if (trackIdentity) normalizeRowForKernelIdentityCache.set(rawRow, hit);
-    return {
-      row: hit.row.slice(),
-      original: validU32 ? rawRow.subarray(0) : words,
-      stripped: hit.stripped,
-      revDowngraded: false,
-    };
-  }
-  const original = validU32 ? rawRow.subarray(0) : words;
+  const original = words;
   const { row, stripped } = normalizeStyleRowWordsValidated(original, nodeId);
-  const template = {
-    words: original.slice(),
-    row: row.slice(),
-    stripped,
-    length: words.length,
-  };
-  if (normalizeRowForKernelContentCache.size >= NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX) {
-    normalizeRowForKernelContentCache.clear();
-  }
-  normalizeRowForKernelContentCache.set(key, template);
+  const template = { words: original.slice(), row: row.slice(), stripped };
+  insertNormalizeRowContent(words[1], words[76], template);
   if (trackIdentity) {
     normalizeRowForKernelIdentityCache.set(rawRow, template);
   }
   return { row, original, stripped, revDowngraded: false };
+}
+
+function insertNormalizeRowContent(w1, w76, template) {
+  if (normalizeRowForKernelContentCount >= NORMALIZE_ROW_FOR_KERNEL_CACHE_MAX) {
+    normalizeRowForKernelContentCache.clear();
+    normalizeRowForKernelContentCount = 0;
+  }
+  let bucketOuter = normalizeRowForKernelContentCache.get(w1);
+  if (bucketOuter === undefined) {
+    bucketOuter = new Map();
+    normalizeRowForKernelContentCache.set(w1, bucketOuter);
+  }
+  const bucket = bucketOuter.get(w76);
+  if (bucket !== undefined) {
+    bucket.push(template);
+  } else {
+    bucketOuter.set(w76, [template]);
+  }
+  normalizeRowForKernelContentCount += 1;
 }
 
 /**
@@ -7508,19 +7552,20 @@ export function preparePlanInput(input, env = {}) {
   const walkStackParent = [];
   const walkStackAncLen = [];
   function walkTree(root) {
-    let sp = 0;
+    let sp = 1;
     walkStackNode[0] = root;
     walkStackParent[0] = null;
     walkStackAncLen[0] = 0;
-    sp = 1;
+    let curAncLen = 0;
     while (sp > 0) {
       sp -= 1;
       const node = walkStackNode[sp];
       const parentRec = walkStackParent[sp];
       const ancLen = walkStackAncLen[sp];
-      walkStackNode[sp] = undefined;
-      walkStackParent[sp] = undefined;
-      if (walkAncestors.length !== ancLen) walkAncestors.length = ancLen;
+      if (curAncLen !== ancLen) {
+        walkAncestors.length = ancLen;
+        curAncLen = ancLen;
+      }
       walkChildrenMode = 0;
       const rec = walk(node, parentRec, walkAncestors);
       if (rec !== null && parentRec !== null) parentRec.children.push(rec.index);
@@ -7530,7 +7575,10 @@ export function preparePlanInput(input, env = {}) {
         walkKids = null;
         const childParent = mode === 2 ? rec : parentRec;
         const childAncLen = mode === 2 ? ancLen + 1 : ancLen;
-        if (mode === 2) walkAncestors.push(rec);
+        if (mode === 2) {
+          walkAncestors.push(rec);
+          curAncLen = childAncLen;
+        }
         for (let i = kids.length - 1; i >= 0; i -= 1) {
           walkStackNode[sp] = kids[i];
           walkStackParent[sp] = childParent;
@@ -7539,6 +7587,10 @@ export function preparePlanInput(input, env = {}) {
         }
       }
     }
+    walkStackNode.length = 0;
+    walkStackParent.length = 0;
+    walkStackAncLen.length = 0;
+    walkAncestors.length = 0;
   }
 
   walkTree(input.root);
@@ -8543,124 +8595,132 @@ const ITEM_MATRIX_OFF = Object.freeze({
 const CLIP_PATH_FLAG = 128;
 
 function decodeItemRows(itemWords) {
+  const OFF_KIND = 0, OFF_ROLE = 1, OFF_NODE_ID = 2, OFF_RECT = 3, OFF_RADIUS = 7, OFF_COLOR = 11;
+  const OFF_BORDER_COLOR = 15, OFF_BORDER_WIDTH = 19, OFF_CLIP_PRESENT = 20, OFF_CLIP_RECT = 21;
+  const OFF_TEXTURE_REF = 25, OFF_TEX_PAGE = 26, OFF_GLYPH_UVS_PRESENT = 27, OFF_GLYPH_UVS = 28;
+  const OFF_UV_RECT_PRESENT = 32, OFF_UV_RECT = 33, OFF_AUX_HANDLE = 37, OFF_FLAGS = 38, OFF_OPACITY = 39;
+  const OFF_EXTRA = 40, OFF_BORDER_WIDTHS_PRESENT = 44, OFF_BORDER_WIDTHS = 45, OFF_A_EXTRA_PRESENT = 49;
+  const OFF_A_EXTRA = 50, OFF_BORDER_STYLE_PRESENT = 54, OFF_BORDER_STYLE = 55, OFF_TEXT_STROKE_PRESENT = 56;
+  const OFF_TEXT_STROKE_WIDTH = 57, OFF_TEXT_STROKE_COLOR = 58, OFF_RADIUS_Y_PRESENT = 62, OFF_RADIUS_Y = 63;
+  const OFF_TEXTURE_REF_PRESENT = 67, OFF_PSEUDO = 68, OFF_PLACEHOLDER = 69, OFF_TEXT_META = 70, OFF_TEXT_META2 = 71;
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
   for (let i = 0; i < count; i += 1) {
     const base = i * ITEM_STRIDE_FLOATS;
-    const roleCode = Math.round(itemWords[base + ITEM_OFF.ROLE]);
+    const roleCode = Math.round(itemWords[base + OFF_ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
     const item = {
-      kind: itemWords[base + ITEM_OFF.KIND],
+      kind: itemWords[base + OFF_KIND],
       role,
       roleCode,
-      nodeId: itemWords[base + ITEM_OFF.NODE_ID],
+      nodeId: itemWords[base + OFF_NODE_ID],
       rect: [
-        itemWords[base + ITEM_OFF.RECT],
-        itemWords[base + ITEM_OFF.RECT + 1],
-        itemWords[base + ITEM_OFF.RECT + 2],
-        itemWords[base + ITEM_OFF.RECT + 3],
+        itemWords[base + OFF_RECT],
+        itemWords[base + OFF_RECT + 1],
+        itemWords[base + OFF_RECT + 2],
+        itemWords[base + OFF_RECT + 3],
       ],
       radius: [
-        itemWords[base + ITEM_OFF.RADIUS],
-        itemWords[base + ITEM_OFF.RADIUS + 1],
-        itemWords[base + ITEM_OFF.RADIUS + 2],
-        itemWords[base + ITEM_OFF.RADIUS + 3],
+        itemWords[base + OFF_RADIUS],
+        itemWords[base + OFF_RADIUS + 1],
+        itemWords[base + OFF_RADIUS + 2],
+        itemWords[base + OFF_RADIUS + 3],
       ],
-      radiusY: itemWords[base + ITEM_OFF.RADIUS_Y_PRESENT]
+      radiusY: itemWords[base + OFF_RADIUS_Y_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.RADIUS_Y],
-          itemWords[base + ITEM_OFF.RADIUS_Y + 1],
-          itemWords[base + ITEM_OFF.RADIUS_Y + 2],
-          itemWords[base + ITEM_OFF.RADIUS_Y + 3],
+          itemWords[base + OFF_RADIUS_Y],
+          itemWords[base + OFF_RADIUS_Y + 1],
+          itemWords[base + OFF_RADIUS_Y + 2],
+          itemWords[base + OFF_RADIUS_Y + 3],
         ]
         : null,
       color: [
-        itemWords[base + ITEM_OFF.COLOR],
-        itemWords[base + ITEM_OFF.COLOR + 1],
-        itemWords[base + ITEM_OFF.COLOR + 2],
-        itemWords[base + ITEM_OFF.COLOR + 3],
+        itemWords[base + OFF_COLOR],
+        itemWords[base + OFF_COLOR + 1],
+        itemWords[base + OFF_COLOR + 2],
+        itemWords[base + OFF_COLOR + 3],
       ],
       borderColor: [
-        itemWords[base + ITEM_OFF.BORDER_COLOR],
-        itemWords[base + ITEM_OFF.BORDER_COLOR + 1],
-        itemWords[base + ITEM_OFF.BORDER_COLOR + 2],
-        itemWords[base + ITEM_OFF.BORDER_COLOR + 3],
+        itemWords[base + OFF_BORDER_COLOR],
+        itemWords[base + OFF_BORDER_COLOR + 1],
+        itemWords[base + OFF_BORDER_COLOR + 2],
+        itemWords[base + OFF_BORDER_COLOR + 3],
       ],
-      borderWidth: itemWords[base + ITEM_OFF.BORDER_WIDTH],
-      clipRect: itemWords[base + ITEM_OFF.CLIP_PRESENT]
+      borderWidth: itemWords[base + OFF_BORDER_WIDTH],
+      clipRect: itemWords[base + OFF_CLIP_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.CLIP_RECT],
-          itemWords[base + ITEM_OFF.CLIP_RECT + 1],
-          itemWords[base + ITEM_OFF.CLIP_RECT + 2],
-          itemWords[base + ITEM_OFF.CLIP_RECT + 3],
+          itemWords[base + OFF_CLIP_RECT],
+          itemWords[base + OFF_CLIP_RECT + 1],
+          itemWords[base + OFF_CLIP_RECT + 2],
+          itemWords[base + OFF_CLIP_RECT + 3],
         ]
         : null,
-      textureRef: itemWords[base + ITEM_OFF.TEXTURE_REF_PRESENT]
-        ? itemWords[base + ITEM_OFF.TEXTURE_REF]
+      textureRef: itemWords[base + OFF_TEXTURE_REF_PRESENT]
+        ? itemWords[base + OFF_TEXTURE_REF]
         : null,
-      texOrAtlasPage: itemWords[base + ITEM_OFF.TEX_PAGE],
-      glyphUvs: itemWords[base + ITEM_OFF.GLYPH_UVS_PRESENT]
+      texOrAtlasPage: itemWords[base + OFF_TEX_PAGE],
+      glyphUvs: itemWords[base + OFF_GLYPH_UVS_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.GLYPH_UVS],
-          itemWords[base + ITEM_OFF.GLYPH_UVS + 1],
-          itemWords[base + ITEM_OFF.GLYPH_UVS + 2],
-          itemWords[base + ITEM_OFF.GLYPH_UVS + 3],
+          itemWords[base + OFF_GLYPH_UVS],
+          itemWords[base + OFF_GLYPH_UVS + 1],
+          itemWords[base + OFF_GLYPH_UVS + 2],
+          itemWords[base + OFF_GLYPH_UVS + 3],
         ]
         : null,
-      uvRect: itemWords[base + ITEM_OFF.UV_RECT_PRESENT]
+      uvRect: itemWords[base + OFF_UV_RECT_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.UV_RECT],
-          itemWords[base + ITEM_OFF.UV_RECT + 1],
-          itemWords[base + ITEM_OFF.UV_RECT + 2],
-          itemWords[base + ITEM_OFF.UV_RECT + 3],
+          itemWords[base + OFF_UV_RECT],
+          itemWords[base + OFF_UV_RECT + 1],
+          itemWords[base + OFF_UV_RECT + 2],
+          itemWords[base + OFF_UV_RECT + 3],
         ]
         : null,
-      auxHandle: itemWords[base + ITEM_OFF.AUX_HANDLE],
-      flags: itemWords[base + ITEM_OFF.FLAGS],
-      opacity: itemWords[base + ITEM_OFF.OPACITY],
+      auxHandle: itemWords[base + OFF_AUX_HANDLE],
+      flags: itemWords[base + OFF_FLAGS],
+      opacity: itemWords[base + OFF_OPACITY],
       extra: [
-        itemWords[base + ITEM_OFF.EXTRA],
-        itemWords[base + ITEM_OFF.EXTRA + 1],
-        itemWords[base + ITEM_OFF.EXTRA + 2],
-        itemWords[base + ITEM_OFF.EXTRA + 3],
+        itemWords[base + OFF_EXTRA],
+        itemWords[base + OFF_EXTRA + 1],
+        itemWords[base + OFF_EXTRA + 2],
+        itemWords[base + OFF_EXTRA + 3],
       ],
-      borderWidths: itemWords[base + ITEM_OFF.BORDER_WIDTHS_PRESENT]
+      borderWidths: itemWords[base + OFF_BORDER_WIDTHS_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.BORDER_WIDTHS],
-          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 1],
-          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 2],
-          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 3],
+          itemWords[base + OFF_BORDER_WIDTHS],
+          itemWords[base + OFF_BORDER_WIDTHS + 1],
+          itemWords[base + OFF_BORDER_WIDTHS + 2],
+          itemWords[base + OFF_BORDER_WIDTHS + 3],
         ]
         : null,
-      aExtra: itemWords[base + ITEM_OFF.A_EXTRA_PRESENT]
+      aExtra: itemWords[base + OFF_A_EXTRA_PRESENT]
         ? [
-          itemWords[base + ITEM_OFF.A_EXTRA],
-          itemWords[base + ITEM_OFF.A_EXTRA + 1],
-          itemWords[base + ITEM_OFF.A_EXTRA + 2],
-          itemWords[base + ITEM_OFF.A_EXTRA + 3],
+          itemWords[base + OFF_A_EXTRA],
+          itemWords[base + OFF_A_EXTRA + 1],
+          itemWords[base + OFF_A_EXTRA + 2],
+          itemWords[base + OFF_A_EXTRA + 3],
         ]
         : null,
-      borderStyle: itemWords[base + ITEM_OFF.BORDER_STYLE_PRESENT]
-        ? itemWords[base + ITEM_OFF.BORDER_STYLE]
+      borderStyle: itemWords[base + OFF_BORDER_STYLE_PRESENT]
+        ? itemWords[base + OFF_BORDER_STYLE]
         : null,
-      textStroke: itemWords[base + ITEM_OFF.TEXT_STROKE_PRESENT]
+      textStroke: itemWords[base + OFF_TEXT_STROKE_PRESENT]
         ? {
-          width: itemWords[base + ITEM_OFF.TEXT_STROKE_WIDTH],
+          width: itemWords[base + OFF_TEXT_STROKE_WIDTH],
           color: [
-            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR],
-            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 1],
-            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 2],
-            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 3],
+            itemWords[base + OFF_TEXT_STROKE_COLOR],
+            itemWords[base + OFF_TEXT_STROKE_COLOR + 1],
+            itemWords[base + OFF_TEXT_STROKE_COLOR + 2],
+            itemWords[base + OFF_TEXT_STROKE_COLOR + 3],
           ],
         }
         : null,
-      textMeta: Math.round(itemWords[base + ITEM_OFF.TEXT_META]),
-      textMeta2: Math.round(itemWords[base + ITEM_OFF.TEXT_META2]),
+      textMeta: Math.round(itemWords[base + OFF_TEXT_META]),
+      textMeta2: Math.round(itemWords[base + OFF_TEXT_META2]),
     };
-    const pseudoCode = Math.round(itemWords[base + ITEM_OFF.PSEUDO]);
+    const pseudoCode = Math.round(itemWords[base + OFF_PSEUDO]);
     if (pseudoCode === 1) item.pseudo = '::before';
     else if (pseudoCode === 2) item.pseudo = '::after';
-    if (Math.round(itemWords[base + ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
+    if (Math.round(itemWords[base + OFF_PLACEHOLDER]) !== 0) item.placeholder = true;
     out[i] = item;
   }
   return out;
@@ -8887,30 +8947,6 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
 // M377 S2e: group table + filter-state descriptor decode (kernel abi-v4)
 // ---------------------------------------------------------------------------
 
-function decodeGroupRows(groupWords) {
-  if (!(groupWords instanceof Float32Array) || groupWords.length === 0) return [];
-  const count = Math.floor(groupWords.length / GROUP_STRIDE_FLOATS);
-  const out = new Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const base = i * GROUP_STRIDE_FLOATS;
-    out[i] = {
-      groupId: Math.round(groupWords[base]),
-      nodeId: Math.round(groupWords[base + 1]),
-      openItemIndex: Math.round(groupWords[base + 2]),
-      closeItemIndex: Math.round(groupWords[base + 3]),
-      itemStart: Math.round(groupWords[base + 4]),
-      itemEnd: Math.round(groupWords[base + 5]),
-      opacity: groupWords[base + 6],
-      blendCode: Math.round(groupWords[base + 7]),
-      isolationCode: Math.round(groupWords[base + 8]),
-      isolated: Math.round(groupWords[base + 9]),
-      pseudoCode: Math.round(groupWords[base + 10]),
-      flags: Math.round(groupWords[base + 11]),
-    };
-  }
-  return out;
-}
-
 function decodeFilterStateRows(filterStateWords) {
   if (!(filterStateWords instanceof Float32Array) || filterStateWords.length === 0) return [];
   const count = Math.floor(filterStateWords.length / FILTER_STATE_STRIDE_FLOATS);
@@ -9097,9 +9133,8 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
           { label: 'filterSteps', kind: row.kind, itemIndex },
         );
       }
-      const stepMatrixRow = stepMatrixByKey
-        ? stepMatrixByKey.get(`${row.itemIndex}:${row.stepIndex}`)
-        : null;
+      const byStep = stepMatrixByKey ? stepMatrixByKey.get(row.itemIndex) : undefined;
+      const stepMatrixRow = byStep !== undefined ? byStep.get(row.stepIndex) : undefined;
       if (!stepMatrixRow) {
         throw coreError(
           `render-plan kernel filter-step-matrix row is missing for item ${row.itemIndex} step ${row.stepIndex} (${name})`,
@@ -9540,13 +9575,12 @@ function attachKernelBorderColors(out, items) {
     const item = items[i];
     let sides;
     const slots = numericByNode.get(item.nodeId);
+    const pcode = item.pseudo === '::before' ? 1 : (item.pseudo === '::after' ? 2 : 0);
     if (slots !== undefined) {
-      const p = item.pseudo;
-      const pcode = p === '::before' ? 1 : (p === '::after' ? 2 : 0);
       sides = slots[pcode];
     }
     if (sides === undefined && hasStringKeys) {
-      sides = stringByNode.get(`${item.nodeId}:${pseudoCodeOfItem(item)}`);
+      sides = stringByNode.get(`${item.nodeId}:${pcode}`);
     }
     if (!Array.isArray(sides) || sides.length < 4) continue;
     const rawOpacity = Number(item.opacity);
@@ -9618,51 +9652,58 @@ function decodeKernelOutputs(out) {
     ? out.prepared.pseudoItemMeta
     : null;
   const textShadowCount = Math.floor(out.textShadows.length / TEXT_SHADOW_STRIDE_FLOATS);
-  const textShadowRowsByItem = new Map();
-  for (let i = 0; i < textShadowCount; i += 1) {
-    const base = i * TEXT_SHADOW_STRIDE_FLOATS;
-    const itemIndex = Math.round(out.textShadows[base]);
-    const rows = textShadowRowsByItem.get(itemIndex);
-    if (rows) rows.push(base);
-    else textShadowRowsByItem.set(itemIndex, [base]);
-  }
-  for (const [itemIndex, bases] of textShadowRowsByItem) {
-    const item = items[itemIndex];
-    if (!item) continue;
-    let layers = null;
-    const pcode = pseudoCodeOfItem(item);
-    const meta = pcode !== 0
-      ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}:${f32Bits(item.opacity)}`) : null)
-      : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
-    if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
-      const rebuilt = [];
-      for (const raw of meta.layers) {
-        const alpha = clamp01(raw.color[3] * meta.opacity);
-        if (!(alpha > 0)) continue;
-        rebuilt.push({
-          x: raw.x,
-          y: raw.y,
-          blur: raw.blur,
-          color: [raw.color[0], raw.color[1], raw.color[2], alpha],
-        });
+  if (textShadowCount > 0) {
+    const textShadowRowsByItem = new Map();
+    const shadowWords = out.textShadows;
+    for (let i = 0; i < textShadowCount; i += 1) {
+      const base = i * TEXT_SHADOW_STRIDE_FLOATS;
+      const itemIndex = Math.round(shadowWords[base]);
+      const rows = textShadowRowsByItem.get(itemIndex);
+      if (rows !== undefined) rows.push(base);
+      else textShadowRowsByItem.set(itemIndex, [base]);
+    }
+    for (const [itemIndex, bases] of textShadowRowsByItem) {
+      const item = items[itemIndex];
+      if (!item) continue;
+      let layers = null;
+      const pcode = item.pseudo === "::before" ? 1 : (item.pseudo === "::after" ? 2 : 0);
+      const meta = pcode !== 0
+        ? (pseudoTextShadowMeta ? pseudoTextShadowMeta.get(`${item.nodeId}:${pcode}:${f32Bits(item.opacity)}`) : null)
+        : (textShadowMeta ? textShadowMeta.get(item.nodeId) : null);
+      if (meta && Array.isArray(meta.layers) && meta.layers.length > 0) {
+        const rebuilt = [];
+        for (const raw of meta.layers) {
+          const alpha = clamp01(raw.color[3] * meta.opacity);
+          if (!(alpha > 0)) continue;
+          rebuilt.push({
+            x: raw.x,
+            y: raw.y,
+            blur: raw.blur,
+            color: [raw.color[0], raw.color[1], raw.color[2], alpha],
+          });
+        }
+        if (rebuilt.length === bases.length) layers = rebuilt;
       }
-      if (rebuilt.length === bases.length) layers = rebuilt;
+      if (!layers) {
+        layers = new Array(bases.length);
+        for (let bi = 0; bi < bases.length; bi += 1) {
+          const base = bases[bi];
+          layers[bi] = {
+            x: shadowWords[base + 1],
+            y: shadowWords[base + 2],
+            blur: shadowWords[base + 3],
+            color: [
+              shadowWords[base + 4],
+              shadowWords[base + 5],
+              shadowWords[base + 6],
+              shadowWords[base + 7],
+            ],
+          };
+        }
+      }
+      if (Array.isArray(item.textShadow)) item.textShadow.push(...layers);
+      else item.textShadow = layers;
     }
-    if (!layers) {
-      layers = bases.map((base) => ({
-        x: out.textShadows[base + 1],
-        y: out.textShadows[base + 2],
-        blur: out.textShadows[base + 3],
-        color: [
-          out.textShadows[base + 4],
-          out.textShadows[base + 5],
-          out.textShadows[base + 6],
-          out.textShadows[base + 7],
-        ],
-      }));
-    }
-    if (Array.isArray(item.textShadow)) item.textShadow.push(...layers);
-    else item.textShadow = layers;
   }
   // Composite items reattach resolvedClipPath decoded from the clip table.
   if (out.clipTable) {
@@ -9684,71 +9725,85 @@ function decodeKernelOutputs(out) {
   // item.filterState / item.filter. The kernel owns the structural decisions
   // and supplies composed + per-step matrices from the filter-matrix and
   // filter-step-matrix tables; missing/malformed matrix rows fail closed.
-  const groupRecords = decodeGroupRows(out.groups);
+  const groupWords = out.groups;
+  const groupStride = GROUP_STRIDE_FLOATS;
+  const groupCount = groupWords instanceof Float32Array ? Math.floor(groupWords.length / groupStride) : 0;
   const groups = [];
-  for (const row of groupRecords) {
-    const openItem = items[row.openItemIndex];
-    const closeItem = items[row.closeItemIndex];
+  for (let gi = 0; gi < groupCount; gi += 1) {
+    const gb = gi * groupStride;
+    const rowGroupId = Math.round(groupWords[gb]);
+    const rowNodeId = Math.round(groupWords[gb + 1]);
+    const rowOpenItemIndex = Math.round(groupWords[gb + 2]);
+    const rowCloseItemIndex = Math.round(groupWords[gb + 3]);
+    const rowItemStart = Math.round(groupWords[gb + 4]);
+    const rowItemEnd = Math.round(groupWords[gb + 5]);
+    const rowOpacity = groupWords[gb + 6];
+    const rowBlendCode = Math.round(groupWords[gb + 7]);
+    const rowIsolationCode = Math.round(groupWords[gb + 8]);
+    const rowIsolated = Math.round(groupWords[gb + 9]);
+    const rowPseudoCode = Math.round(groupWords[gb + 10]);
+    const openItem = items[rowOpenItemIndex];
+    const closeItem = items[rowCloseItemIndex];
     if (!openItem || openItem.roleCode !== ROLE_GROUP_OPEN_CODE) {
       throw coreError(
-        `render-plan kernel group table row ${row.groupId} open marker index ${row.openItemIndex} is invalid`,
+        `render-plan kernel group table row ${rowGroupId} open marker index ${rowOpenItemIndex} is invalid`,
         RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
-        { label: 'groups', groupId: row.groupId, openItemIndex: row.openItemIndex },
+        { label: 'groups', groupId: rowGroupId, openItemIndex: rowOpenItemIndex },
       );
     }
     if (!closeItem || closeItem.roleCode !== ROLE_GROUP_CLOSE_CODE) {
       throw coreError(
-        `render-plan kernel group table row ${row.groupId} close marker index ${row.closeItemIndex} is invalid`,
+        `render-plan kernel group table row ${rowGroupId} close marker index ${rowCloseItemIndex} is invalid`,
         RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
-        { label: 'groups', groupId: row.groupId, closeItemIndex: row.closeItemIndex },
+        { label: 'groups', groupId: rowGroupId, closeItemIndex: rowCloseItemIndex },
       );
     }
-    const blendMode = BLEND_MODE_BY_CODE[row.blendCode];
+    const blendMode = BLEND_MODE_BY_CODE[rowBlendCode];
     if (blendMode === undefined) {
       throw coreError(
-        `render-plan kernel group table row ${row.groupId} has unknown blend code ${row.blendCode}`,
+        `render-plan kernel group table row ${rowGroupId} has unknown blend code ${rowBlendCode}`,
         RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
-        { label: 'groups', groupId: row.groupId, blendCode: row.blendCode },
+        { label: 'groups', groupId: rowGroupId, blendCode: rowBlendCode },
       );
     }
-    const isolation = ISOLATION_KEYWORD_BY_CODE[row.isolationCode];
+    const isolation = ISOLATION_KEYWORD_BY_CODE[rowIsolationCode];
     if (isolation === undefined) {
       throw coreError(
-        `render-plan kernel group table row ${row.groupId} has unknown isolation code ${row.isolationCode}`,
+        `render-plan kernel group table row ${rowGroupId} has unknown isolation code ${rowIsolationCode}`,
         RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_POINTER,
-        { label: 'groups', groupId: row.groupId, isolationCode: row.isolationCode },
+        { label: 'groups', groupId: rowGroupId, isolationCode: rowIsolationCode },
       );
     }
-    const isolated = row.isolated === 1;
+    const isolated = rowIsolated === 1;
     const descriptor = {
-      groupId: row.groupId,
-      nodeId: row.nodeId,
-      openItemIndex: row.openItemIndex,
-      closeItemIndex: row.closeItemIndex,
-      itemStart: row.itemStart,
-      itemEnd: row.itemEnd,
+      groupId: rowGroupId,
+      nodeId: rowNodeId,
+      openItemIndex: rowOpenItemIndex,
+      closeItemIndex: rowCloseItemIndex,
+      itemStart: rowItemStart,
+      itemEnd: rowItemEnd,
       bounds: openItem.rect.slice(),
       rect: openItem.rect.slice(),
       radius: openItem.radius.slice(),
       ...(openItem.radiusY ? { radiusY: openItem.radiusY.slice() } : {}),
-      opacity: row.opacity,
+      opacity: rowOpacity,
       blendMode,
       mixBlendMode: blendMode,
       isolation,
       isolated,
     };
-    if (row.pseudoCode === 1) descriptor.pseudo = '::before';
-    else if (row.pseudoCode === 2) descriptor.pseudo = '::after';
+    if (rowPseudoCode === 1) descriptor.pseudo = '::before';
+    else if (rowPseudoCode === 2) descriptor.pseudo = '::after';
     groups.push(descriptor);
-    openItem.groupId = row.groupId;
+    openItem.groupId = rowGroupId;
     openItem.groupBoundary = 'open';
     openItem.blendMode = blendMode;
     openItem.mixBlendMode = blendMode;
     openItem.isolation = isolation;
     openItem.isolated = isolated;
-    openItem.itemStart = row.itemStart;
-    openItem.itemEnd = row.itemEnd;
-    closeItem.groupId = row.groupId;
+    openItem.itemStart = rowItemStart;
+    openItem.itemEnd = rowItemEnd;
+    closeItem.groupId = rowGroupId;
     closeItem.groupBoundary = 'close';
     closeItem.blendMode = blendMode;
     closeItem.mixBlendMode = blendMode;
@@ -9867,7 +9922,12 @@ function decodeKernelOutputs(out) {
           { label: 'filterStepMatrices', row: i, itemIndex: row.itemIndex, stepIndex: row.stepIndex },
         );
       }
-      filterStepMatrixByKey.set(`${row.itemIndex}:${row.stepIndex}`, row);
+      let byStep = filterStepMatrixByKey.get(row.itemIndex);
+      if (byStep === undefined) {
+        byStep = new Map();
+        filterStepMatrixByKey.set(row.itemIndex, byStep);
+      }
+      byStep.set(row.stepIndex, row);
     }
   }
   const filterFunctionsByItem = new Map();
@@ -9919,7 +9979,10 @@ function decodeKernelOutputs(out) {
   // ellipsis metadata and materialize the textDecorations / selectionHighlights
   // mirrors from the staged descriptor info + item row word 70 bits.
   const nodeMetaMap = new Map();
-  for (const info of out.prepared.runsInfo || []) {
+  const runsInfo = out.prepared.runsInfo;
+  const runsInfoLen = Array.isArray(runsInfo) ? runsInfo.length : 0;
+  for (let ri = 0; ri < runsInfoLen; ri += 1) {
+    const info = runsInfo[ri];
     if (!info || !info.nodeMeta) continue;
     let entry = nodeMetaMap.get(info.nodeId);
     if (!entry) {
@@ -9942,7 +10005,8 @@ function decodeKernelOutputs(out) {
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     const metaBits = item.textMeta | 0;
-    if (item.role === 'glyph') {
+    const roleCode = item.roleCode;
+    if (roleCode === 3) {
       if ((metaBits & TEXT_META_ITEM.SELECTED) !== 0) item.selected = true;
       if ((metaBits & TEXT_META_ITEM.ELLIPSIS) !== 0) item.ellipsis = true;
       if ((metaBits & TEXT_META_ITEM.TEXT_GRADIENT) !== 0) {
@@ -9952,7 +10016,7 @@ function decodeKernelOutputs(out) {
           if (cloned) item.textGradient = cloned;
         }
       }
-    } else if (item.role === 'text-decoration') {
+    } else if (roleCode === 9) {
       const lineCode = (metaBits >> TEXT_META_ITEM.DECO_LINE_SHIFT) & 0x7;
       const styleCode = (metaBits >> TEXT_META_ITEM.DECO_STYLE_SHIFT) & 0x7;
       const line = DECO_LINE_NAME_BY_CODE[lineCode] || 'underline';
@@ -9987,7 +10051,7 @@ function decodeKernelOutputs(out) {
       };
       if (item.pseudo) mirror.pseudo = item.pseudo;
       textDecorations.push(mirror);
-    } else if (item.role === 'selection') {
+    } else if (roleCode === 10) {
       const nm = nodeMetaMap.get(item.nodeId);
       const record = item.pseudo
         ? { backgroundColor: DEFAULT_SELECTION_BACKGROUND.slice(), color: null }
@@ -10040,7 +10104,9 @@ function decodeKernelOutputs(out) {
   const filters = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (item.kind === RENDER_KIND.BOX && (item.role === 'background' || item.role === 'border' || item.role === 'pseudo-content')) {
+    const kind = item.kind;
+    const rc = item.roleCode;
+    if (kind === RENDER_KIND.BOX && (rc === 1 || rc === 2 || rc === 8)) {
       const box = {
         nodeId: item.nodeId,
         itemIndex: i,
@@ -10059,7 +10125,7 @@ function decodeKernelOutputs(out) {
       }
       boxes.push(box);
     }
-    if (item.kind === RENDER_KIND.BACKDROP_BLUR) {
+    if (kind === RENDER_KIND.BACKDROP_BLUR) {
       const mirror = {
         nodeId: item.nodeId,
         itemIndex: i,
@@ -10073,7 +10139,7 @@ function decodeKernelOutputs(out) {
       if (item.resolvedClipPath) mirror.resolvedClipPath = item.resolvedClipPath;
       backdropBlurs.push(mirror);
     }
-    if (item.role === 'filter') {
+    if (rc === 7) {
       // M377 S2e: full JS mirror shape from the reattached filter state
       // descriptor; non-S2e cores keep the S2a fallback values (filterAlpha /
       // alpha 1, supported true, needsOffscreenPass = blur > 0).
