@@ -81,6 +81,12 @@ function scalarValue(v, depth) {
 }
 
 function scalarText(v, depth) {
+  if (v == null) return '';
+  const t = typeof v;
+  if (t === 'string') return v;
+  if (t === 'number') return Number.isNaN(v) ? 'NaN' : String(v);
+  if (t === 'boolean' || t === 'bigint') return String(v);
+  if (t !== 'object') return '';
   const out = [];
   scalarTextInto(v, depth, out);
   return out.length === 0 ? '' : (out.length === 1 ? out[0] : out.join(''));
@@ -174,18 +180,21 @@ const MARGIN_KEY_EXACT = new Set([
   'block-start', 'block-end', 'inline-start', 'inline-end',
 ]);
 const MARGIN_KEY_MEMO_LIMIT = 512;
+// Single-lookup memo seeded with the canonical spellings: every common key
+// resolves with one Map.get instead of Set.has + memo probe; arbitrary
+// case/whitespace variants memoize their trim().toLowerCase() result.
 const marginKeyMemo = new Map();
-function isMarginAliasKey(key) {
-  if (MARGIN_KEY_EXACT.has(key)) return true;
-  return isMarginAliasKeySlow(key);
+function seedMarginKeyMemo() {
+  marginKeyMemo.clear();
+  for (const key of MARGIN_KEY_EXACT) marginKeyMemo.set(key, true);
 }
-function isMarginAliasKeySlow(key) {
+seedMarginKeyMemo();
+function isMarginAliasKey(key) {
   let hit = marginKeyMemo.get(key);
-  if (hit === undefined) {
-    hit = MARGIN_LOWER_KEYS.has(key.trim().toLowerCase());
-    if (marginKeyMemo.size >= MARGIN_KEY_MEMO_LIMIT) marginKeyMemo.clear();
-    marginKeyMemo.set(key, hit);
-  }
+  if (hit !== undefined) return hit;
+  hit = MARGIN_LOWER_KEYS.has(key.trim().toLowerCase());
+  if (marginKeyMemo.size >= MARGIN_KEY_MEMO_LIMIT) seedMarginKeyMemo();
+  marginKeyMemo.set(key, hit);
   return hit;
 }
 
@@ -197,6 +206,18 @@ const GP_PROPS = Object.freeze([
 const GP_SINK_KEYS = Object.freeze(GP_PROPS.map((prop) => 'gp:' + prop));
 const RE_HAS_NON_WS = /\S/;
 const DEFAULT_RECORD_KEYS = Object.freeze(['styleRecord', 'record', 'style']);
+// ASCII s/S v/V g/G tag test without a toLowerCase() allocation; non-ASCII
+// 3-code-unit tags keep the exact String#toLowerCase() comparison.
+function isSvgTag(tag) {
+  if (typeof tag !== 'string' || tag.length !== 3) return false;
+  const c0 = tag.charCodeAt(0);
+  const c1 = tag.charCodeAt(1);
+  const c2 = tag.charCodeAt(2);
+  if (c0 <= 127 && c1 <= 127 && c2 <= 127) {
+    return (c0 | 32) === 115 && (c1 | 32) === 118 && (c2 | 32) === 103;
+  }
+  return tag.toLowerCase() === 'svg';
+}
 function numEq(a, b) {
   return a === b || (Number.isNaN(a) && Number.isNaN(b));
 }
@@ -501,41 +522,37 @@ function cmpPush2(sink, a, b) {
   if (sink.bad) return;
   const arr = sink.arr;
   const i = sink.idx;
-  if (i + 2 > arr.length) { sink.bad = true; return; }
-  const x0 = arr[i];
-  if (x0 !== a && !(typeof x0 === 'number' && typeof a === 'number' && Number.isNaN(x0) && Number.isNaN(a))) {
-    sink.bad = true;
-    return;
+  if (i + 2 <= arr.length) {
+    const x0 = arr[i];
+    if (x0 === a || (x0 !== x0 && a !== a)) {
+      const x1 = arr[i + 1];
+      if (x1 === b || (x1 !== x1 && b !== b)) {
+        sink.idx = i + 2;
+        return;
+      }
+    }
   }
-  const x1 = arr[i + 1];
-  if (x1 !== b && !(typeof x1 === 'number' && typeof b === 'number' && Number.isNaN(x1) && Number.isNaN(b))) {
-    sink.bad = true;
-    return;
-  }
-  sink.idx = i + 2;
+  sink.bad = true;
 }
 
 function cmpPush3(sink, a, b, c) {
   if (sink.bad) return;
   const arr = sink.arr;
   const i = sink.idx;
-  if (i + 3 > arr.length) { sink.bad = true; return; }
-  const x0 = arr[i];
-  if (x0 !== a && !(typeof x0 === 'number' && typeof a === 'number' && Number.isNaN(x0) && Number.isNaN(a))) {
-    sink.bad = true;
-    return;
+  if (i + 3 <= arr.length) {
+    const x0 = arr[i];
+    if (x0 === a || (x0 !== x0 && a !== a)) {
+      const x1 = arr[i + 1];
+      if (x1 === b || (x1 !== x1 && b !== b)) {
+        const x2 = arr[i + 2];
+        if (x2 === c || (x2 !== x2 && c !== c)) {
+          sink.idx = i + 3;
+          return;
+        }
+      }
+    }
   }
-  const x1 = arr[i + 1];
-  if (x1 !== b && !(typeof x1 === 'number' && typeof b === 'number' && Number.isNaN(x1) && Number.isNaN(b))) {
-    sink.bad = true;
-    return;
-  }
-  const x2 = arr[i + 2];
-  if (x2 !== c && !(typeof x2 === 'number' && typeof c === 'number' && Number.isNaN(x2) && Number.isNaN(c))) {
-    sink.bad = true;
-    return;
-  }
-  sink.idx = i + 3;
+  sink.bad = true;
 }
 
 function styleFieldsPartsFresh(source, sink, depth) {
@@ -554,10 +571,14 @@ function styleFieldsPartsFreshArray(source, sink, depth) {
     for (let i = 0; i < SF_DIRECT_COUNT; i++) {
       const key = STYLE_DIRECT_KEYS[i];
       const v = source[key];
-      if (v === undefined || v === null || v === '') continue;
+      if (v == null || v === '') continue;
       const t = typeof v;
-      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-      if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      if (t === 'string' || t === 'number' || t === 'boolean') {
+        sink.push(key, v);
+      } else {
+        const val = scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      }
     }
     const css = source.cssText;
     if (typeof css === 'string') {
@@ -578,10 +599,14 @@ function styleFieldsPartsFreshArray(source, sink, depth) {
         const key = keys[i];
         if (!isMarginAliasKey(key)) continue;
         const v = source[key];
-        if (v === undefined || v === null || v === '') continue;
+        if (v == null || v === '') continue;
         const t = typeof v;
-        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+        if (t === 'string' || t === 'number' || t === 'boolean') {
+          sink.push(key, v);
+        } else {
+          const val = scalarValue(v, 3);
+          if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+        }
       }
     } catch (_e) { /* ignore */ }
     const margins = source.margins;
@@ -602,10 +627,14 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
     for (let i = 0; i < SF_DIRECT_COUNT; i++) {
       const key = STYLE_DIRECT_KEYS[i];
       const v = source[key];
-      if (v === undefined || v === null || v === '') continue;
+      if (v == null || v === '') continue;
       const t = typeof v;
-      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-      if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+      if (t === 'string' || t === 'number' || t === 'boolean') {
+        cmpPush2(sink, key, v);
+      } else {
+        const val = scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+      }
     }
     const css = source.cssText;
     if (typeof css === 'string') {
@@ -626,10 +655,14 @@ function styleFieldsPartsFreshCompare(source, sink, depth) {
         const key = keys[i];
         if (!isMarginAliasKey(key)) continue;
         const v = source[key];
-        if (v === undefined || v === null || v === '') continue;
+        if (v == null || v === '') continue;
         const t = typeof v;
-        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
-        if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+        if (t === 'string' || t === 'number' || t === 'boolean') {
+          cmpPush2(sink, key, v);
+        } else {
+          const val = scalarValue(v, 3);
+          if (val !== null && val !== undefined && val !== '') cmpPush2(sink, key, val);
+        }
       }
     } catch (_e) { /* ignore */ }
     const margins = source.margins;
@@ -1007,56 +1040,67 @@ export function createLayoutEngine(options = {}) {
     return len;
   }
 
-  function pushExtras2(sink, k, v) {
-    if (Array.isArray(sink)) sink.push(k, v);
-    else cmpPush2(sink, k, v);
-  }
-
-  function pushExtras3(sink, tag, k, v) {
-    if (Array.isArray(sink)) sink.push(tag, k, v);
-    else cmpPush3(sink, tag, k, v);
-  }
-
   function pushSvgExtraMap(sink, map) {
     if (!map || typeof map !== 'object') return;
+    const arrSink = Array.isArray(sink);
     try {
       if (map instanceof Map || typeof map.keys === 'function') {
         for (const k of map.keys()) {
           const lk = String(k).toLowerCase();
-          if (lk === 'viewbox' || lk === 'width' || lk === 'height') pushExtras3(sink, '#sm', lk, map.get(k));
+          if (lk === 'viewbox' || lk === 'width' || lk === 'height') {
+            const val = map.get(k);
+            if (arrSink) sink.push('#sm', lk, val);
+            else cmpPush3(sink, '#sm', lk, val);
+          }
         }
       } else {
         const oks = Object.keys(map);
         for (let oi = 0; oi < oks.length; oi++) {
           const lk = String(oks[oi]).toLowerCase();
-          if (lk === 'viewbox' || lk === 'width' || lk === 'height') pushExtras3(sink, '#sm', lk, map[oks[oi]]);
+          if (lk === 'viewbox' || lk === 'width' || lk === 'height') {
+            const val = map[oks[oi]];
+            if (arrSink) sink.push('#sm', lk, val);
+            else cmpPush3(sink, '#sm', lk, val);
+          }
         }
       }
     } catch (_e) { /* ignore */ }
   }
 
   function styleFieldsOfNodeExtras(node, parts) {
+    const arrSink = Array.isArray(parts);
     for (let i = 0, n = NODE_EXTRA_KEYS.length; i < n; i++) {
       const raw = node[NODE_EXTRA_KEYS[i]];
-      if (raw === null || raw === undefined || raw === '') continue;
-      const v = scalarValue(raw, 3);
-      if (v !== null && v !== undefined && v !== '') pushExtras2(parts, AT_KEYS[i], v);
+      if (raw == null || raw === '') continue;
+      const t = typeof raw;
+      let v;
+      if (t === 'string' || t === 'number' || t === 'boolean') v = raw;
+      else v = scalarValue(raw, 3);
+      if (v !== null && v !== undefined && v !== '') {
+        if (arrSink) parts.push(AT_KEYS[i], v);
+        else cmpPush2(parts, AT_KEYS[i], v);
+      }
     }
     const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
-    const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
+    const isSvg = isSvgTag(tag);
     const hasGetAttr = typeof node.getAttribute === 'function';
     if (isSvg && hasGetAttr) {
       for (let i = 0, n = SVG_ATTR_NAMES.length; i < n; i++) {
         const name = SVG_ATTR_NAMES[i];
         const v = node.getAttribute(name);
-        pushExtras2(parts, name, v == null ? '' : String(v));
+        const s = v == null ? '' : String(v);
+        if (arrSink) parts.push(name, s);
+        else cmpPush2(parts, name, s);
       }
     }
     if (hasGetAttr) {
       for (let i = 0, n = SPAN_ATTR_NAMES.length; i < n; i++) {
         const name = SPAN_ATTR_NAMES[i];
         const v = node.getAttribute(name);
-        if (v !== null && v !== undefined && v !== '') pushExtras2(parts, name, v);
+        if (v !== null && v !== undefined && v !== '') {
+          if (arrSink) parts.push(name, v);
+          else cmpPush2(parts, name, v);
+        }
       }
     }
     if (isSvg) {
@@ -1071,8 +1115,14 @@ export function createLayoutEngine(options = {}) {
       const k = SPAN_MAP_KEYS[m];
       const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
       const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
-      if (v1 !== undefined && v1 !== null && v1 !== '') pushExtras3(parts, '#m1', k, v1);
-      if (v2 !== undefined && v2 !== null && v2 !== '') pushExtras3(parts, '#m2', k, v2);
+      if (v1 !== undefined && v1 !== null && v1 !== '') {
+        if (arrSink) parts.push('#m1', k, v1);
+        else cmpPush3(parts, '#m1', k, v1);
+      }
+      if (v2 !== undefined && v2 !== null && v2 !== '') {
+        if (arrSink) parts.push('#m2', k, v2);
+        else cmpPush3(parts, '#m2', k, v2);
+      }
     }
     return parts;
   }
@@ -1319,7 +1369,7 @@ export function createLayoutEngine(options = {}) {
     // grammar above. Returns false (zero-filled with 0xffffffff cells)
     // otherwise so a v2-only mutation that flips validity still misses
     // the cache.
-    const bulkOut = out instanceof Uint32Array && ArrayBuffer.isView(out)
+    const bulkOut = out instanceof Uint32Array
       && offset >= 0 && offset + V2_WORDS <= out.length;
     if (!record || typeof record !== 'object') {
       if (bulkOut) out.set(V2_FILL_INVALID, offset);
@@ -1339,7 +1389,7 @@ export function createLayoutEngine(options = {}) {
         else for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
         return false;
       }
-      const genuineW = w instanceof Uint32Array && ArrayBuffer.isView(w);
+      const genuineW = w instanceof Uint32Array;
       const cached = v2WordsFillCache.get(record);
       if (cached !== undefined) {
         const src = cached.srcWords;
@@ -1892,8 +1942,11 @@ export function createLayoutEngine(options = {}) {
       if (Array.isArray(entries)) {
         for (let i = 0; i < entries.length; i++) {
           const e = entries[i];
+          const args = e.args;
           let v;
-          try { v = fn(...e.args); } catch (_e) { return false; }
+          try {
+            v = args.length >= 2 ? fn(args[0], args[1]) : fn(args[0]);
+          } catch (_e) { return false; }
           if (!valueEq(e.val, v, 5)) return false;
         }
       } else {
@@ -1928,9 +1981,7 @@ export function createLayoutEngine(options = {}) {
             if (!inner) { inner = new Map(); log.set(a0, inner); }
             if (!inner.has(a1)) inner.set(a1, { args: [a0, a1], val: v });
           } else {
-            let inner = log.get(a0);
-            if (!inner) { inner = []; log.set(a0, inner); }
-            if (inner.length === 0) inner.push({ args: [a0], val: v });
+            if (log.get(a0) === undefined) log.set(a0, [{ args: [a0], val: v }]);
           }
         } catch (_recErr) { /* recording must never break layout */ }
         return v;
