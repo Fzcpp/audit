@@ -749,6 +749,51 @@ export function compileShaderProgram(gl, vertexSource = MAIN_VERTEX_SHADER, frag
   return program;
 }
 
+const DEFERRED_PROGRAM_HANDLE_KEY = Symbol.for('air.renderer.deferredProgramHandle');
+const PARALLEL_LINK_INTERNAL_KEY = Symbol.for('air.parallelLink.internal');
+
+function collectBuiltinUniformLocations(gl, program) {
+  return {
+    viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
+    dpr: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uDpr') : null,
+    texture: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uTexture') : null,
+    gradTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uGradTable') : null,
+    clipTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipTable') : null,
+    clipScroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
+  };
+}
+
+function ensureDeferredBuiltinProgram(self) {
+  const handle = self._deferredProgramHandle;
+  if (!handle) return;
+  self._deferredProgramHandle = null;
+  let prog = null;
+  try {
+    const internal = handle[PARALLEL_LINK_INTERNAL_KEY];
+    if (internal && typeof internal.takePendingProgram === 'function') {
+      prog = internal.takePendingProgram();
+    }
+    if (!prog && typeof handle.takePendingProgram === 'function') {
+      prog = handle.takePendingProgram();
+    }
+    if (!prog && typeof handle.takeProgram === 'function') {
+      prog = handle.takeProgram();
+    }
+  } catch {
+    prog = null;
+  }
+  if (!prog) {
+    try { handle.cancel(); } catch { /* best-effort */ }
+    prog = compileShaderProgram(self.gl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+  }
+  self.program = prog;
+  self._uniforms = collectBuiltinUniformLocations(self.gl, prog);
+  self._ownsProgram = true;
+  self._builtinShaderClipActive = true;
+  self._samplersProgram = UNKNOWN;
+  self._uniformsDirty = true;
+}
+
 function resolveColor4(color, fallback, out) {
   const src = color || fallback;
   if (typeof src.length === 'number') {
@@ -1953,23 +1998,32 @@ export class WebGL2InstancedRenderer {
       && typeof options.prelinkedOwnership === 'object'
       ? options.prelinkedOwnership
       : null;
-    this._prelinkedOwnership = prelinkedOwnership;
-    this._ownsProgram = prelinkedBuiltinProgram || !options.program;
-    this._builtinShaderClipActive = prelinkedBuiltinProgram || (!options.program && !options.vertexShader && !options.fragmentShader);
-    this.program = options.program || compileShaderProgram(
-      gl,
-      options.vertexShader || MAIN_VERTEX_SHADER,
-      options.fragmentShader || MAIN_FRAGMENT_SHADER,
-    );
-
-    this._uniforms = {
-      viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uViewport') : null,
-      dpr: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uDpr') : null,
-      texture: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uTexture') : null,
-      gradTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uGradTable') : null,
-      clipTable: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipTable') : null,
-      clipScroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(this.program, 'uClipScroll') : null,
-    };
+    const deferredHandleCandidate = options && typeof options === 'object'
+      ? options[DEFERRED_PROGRAM_HANDLE_KEY]
+      : null;
+    const deferredBuiltinHandle = deferredHandleCandidate
+      && !options.program
+      && !options.vertexShader
+      && !options.fragmentShader
+      ? deferredHandleCandidate
+      : null;
+    this._deferredProgramHandle = deferredBuiltinHandle;
+    this._prelinkedOwnership = deferredBuiltinHandle ? null : prelinkedOwnership;
+    this._ownsProgram = deferredBuiltinHandle ? true : (prelinkedBuiltinProgram || !options.program);
+    this._builtinShaderClipActive = Boolean(deferredBuiltinHandle)
+      || prelinkedBuiltinProgram
+      || (!options.program && !options.vertexShader && !options.fragmentShader);
+    if (deferredBuiltinHandle) {
+      this.program = null;
+      this._uniforms = null;
+    } else {
+      this.program = options.program || compileShaderProgram(
+        gl,
+        options.vertexShader || MAIN_VERTEX_SHADER,
+        options.fragmentShader || MAIN_FRAGMENT_SHADER,
+      );
+      this._uniforms = collectBuiltinUniformLocations(gl, this.program);
+    }
 
     this._gradStatesByData = new WeakMap();
     this._gradStateList = [];
@@ -2812,6 +2866,7 @@ export class WebGL2InstancedRenderer {
   }
 
   _useProgramTracked(program) {
+    if (this._deferredProgramHandle) ensureDeferredBuiltinProgram(this);
     const gl = this.gl;
     if (program !== this._frameProgram) {
       gl.useProgram(program);
@@ -2832,6 +2887,7 @@ export class WebGL2InstancedRenderer {
   }
 
   _applyProgramUniforms() {
+    if (this._deferredProgramHandle) ensureDeferredBuiltinProgram(this);
     const u = this._uniforms;
     this._setUniform2f(u.viewport, this.width, this.height);
     this._setUniform1f(u.dpr, this.dpr);
@@ -3071,6 +3127,7 @@ export class WebGL2InstancedRenderer {
 
   beginFrame(options = {}) {
     if (this._disposed) throw new Error('air-render: renderer already disposed');
+    if (this._deferredProgramHandle) ensureDeferredBuiltinProgram(this);
     const opts = options && typeof options === 'object' ? options : {};
     // M989: an explicit beginFrame owns the frame (drawPlans inside it do
     // not per-call restore; endFrame / boot's split drain restore).
@@ -3128,6 +3185,7 @@ export class WebGL2InstancedRenderer {
     this._uniformsDirty = true;
     this._foreignDirty = true;
     this.gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
+    if (this._deferredProgramHandle && this._inFrame) ensureDeferredBuiltinProgram(this);
     if (this._inFrame && this._frameProgram === this.program) {
       // Apply immediately for the program already active, but keep _uniformsDirty so the next draw that uses
       // the main program re-syncs uViewport/uDpr as well (covers callers that resize between drawPlan calls).
@@ -3790,6 +3848,7 @@ export class WebGL2InstancedRenderer {
   _drawInstanceRange(first, n, uploadData, clipTableRef, program, hasClipHint) {
     const gl = this.gl;
     const stride = INSTANCE_STRIDE_FLOATS;
+    if (this._deferredProgramHandle) ensureDeferredBuiltinProgram(this);
     if (n <= 0) return;
     let hasClip = hasClipHint === true;
     if (hasClipHint === undefined) {
@@ -4291,6 +4350,7 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
     this._uniformWriteCache.clear();
     if (this._disposed) throw new Error('air-render: renderer already disposed');
+    if (this._deferredProgramHandle) ensureDeferredBuiltinProgram(this);
     if (!this._inFrame) {
       this._startFrame();
       this._applyRenderState();
@@ -4829,6 +4889,11 @@ export class WebGL2InstancedRenderer {
 
   dispose() {
     if (this._disposed) return;
+    if (this._deferredProgramHandle) {
+      const pendingHandle = this._deferredProgramHandle;
+      this._deferredProgramHandle = null;
+      try { if (typeof pendingHandle.cancel === 'function') pendingHandle.cancel(); } catch { /* best-effort */ }
+    }
     const gl = this.gl;
     this._invalidateBufferBindingCache();
     if (typeof gl.deleteVertexArray === 'function') gl.deleteVertexArray(this.vao);

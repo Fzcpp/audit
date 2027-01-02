@@ -1617,6 +1617,35 @@ const PUBLISHED_RENDERED_RUNS_ACCESSOR = Object.freeze({
   get: readPublishedRenderedRuns,
 });
 
+const FAST_PRELINK_RACE_BUDGET_MS = 45;
+const DEFERRED_PROGRAM_HANDLE_KEY = Symbol.for('air.renderer.deferredProgramHandle');
+
+function racePrelinkFastBudget(donePromise, budgetMs = FAST_PRELINK_RACE_BUDGET_MS) {
+  const scope = typeof globalThis !== 'undefined' ? globalThis : null;
+  const st = scope && typeof scope.setTimeout === 'function' ? scope.setTimeout.bind(scope) : null;
+  const ct = scope && typeof scope.clearTimeout === 'function' ? scope.clearTimeout.bind(scope) : null;
+  if (!st || !donePromise || typeof donePromise.then !== 'function') {
+    return Promise.resolve('pending');
+  }
+  let timerId = null;
+  const budgetPromise = new Promise((resolve) => {
+    timerId = st(() => {
+      timerId = null;
+      resolve('pending');
+    }, budgetMs);
+  });
+  return Promise.race([
+    Promise.resolve(donePromise).then((v) => (v === true ? 'linked' : 'failed'), () => 'failed'),
+    budgetPromise,
+  ]).then((result) => {
+    if (timerId !== null && ct) {
+      try { ct(timerId); } catch { /* best-effort timer cleanup */ }
+      timerId = null;
+    }
+    return result;
+  });
+}
+
 export function createAirGameBoot(input = {}) {
   const cfg = validateFactoryInput(input);
   const { env, options, deps } = cfg;
@@ -8583,42 +8612,82 @@ export function createAirGameBoot(input = {}) {
       if (shaderWarmup) {
         const refresh = shaderWarmup;
         const refreshGl = shaderWarmupGl;
-        let linked = false;
-        try { linked = (await refresh.done) === true; } catch { /* fail-open */ }
-        if (shaderWarmup === refresh) {
-          shaderWarmup = null;
-          shaderWarmupGl = null;
-        }
-        if (linked) {
-          try {
-            const rr = assemblyOptions.rendererOptions;
-            const rrPlain = rr === undefined || rr === null
-              || (isObjectLike(rr) && typeof rr !== 'function' && !Array.isArray(rr));
-            const callerOwnsShaders = rrPlain && rr
-              ? (rr.program !== undefined || rr.vertexShader !== undefined || rr.fragmentShader !== undefined)
-              : false;
-            const candidate = typeof refresh.getProgram === 'function' ? refresh.getProgram() : null;
-            if (rrPlain && candidate && !callerOwnsShaders && typeof refresh.takeProgram === 'function') {
-              const linkedProgram = refresh.takeProgram();
-              if (linkedProgram) {
-                const ownership = { claimed: false, deleted: false };
-                assemblyOptions.rendererOptions = {
-                  ...(rr && typeof rr === 'object' ? rr : {}),
-                  program: linkedProgram,
-                  prelinkedBuiltinProgram: true,
-                  prelinkedOwnership: ownership,
-                };
-                prelinkedProgramForAssembly = linkedProgram;
-                prelinkedProgramGl = refreshGl;
-                prelinkedOwnershipForAssembly = ownership;
-              }
+        const rr = assemblyOptions.rendererOptions;
+        const rrPlain = rr === undefined || rr === null
+          || (isObjectLike(rr) && typeof rr !== 'function' && !Array.isArray(rr));
+        const callerOwnsShaders = rrPlain && rr
+          ? (rr.program !== undefined || rr.vertexShader !== undefined || rr.fragmentShader !== undefined)
+          : false;
+        if (callerOwnsShaders && rrPlain) {
+          // Caller supplies its own program/shaders: builtin warmup is unneeded,
+          // so cancel immediately instead of blocking runInit on refresh.done.
+          if (shaderWarmup === refresh) {
+            shaderWarmup = null;
+            shaderWarmupGl = null;
+          }
+          try { refresh.cancel(); } catch { /* best-effort */ }
+          checkDisposed('assembly');
+        } else {
+          let raceState = 'pending';
+          try { raceState = await racePrelinkFastBudget(refresh.done, FAST_PRELINK_RACE_BUDGET_MS); } catch { raceState = 'pending'; }
+          if (raceState === 'linked') {
+            if (shaderWarmup === refresh) {
+              shaderWarmup = null;
+              shaderWarmupGl = null;
             }
-          } catch { /* fail-open: keep default synchronous compile */ }
+            try {
+              const candidate = typeof refresh.getProgram === 'function' ? refresh.getProgram() : null;
+              if (rrPlain && candidate && !callerOwnsShaders && typeof refresh.takeProgram === 'function') {
+                const linkedProgram = refresh.takeProgram();
+                if (linkedProgram) {
+                  const ownership = { claimed: false, deleted: false };
+                  assemblyOptions.rendererOptions = {
+                    ...(rr && typeof rr === 'object' ? rr : {}),
+                    program: linkedProgram,
+                    prelinkedBuiltinProgram: true,
+                    prelinkedOwnership: ownership,
+                  };
+                  prelinkedProgramForAssembly = linkedProgram;
+                  prelinkedProgramGl = refreshGl;
+                  prelinkedOwnershipForAssembly = ownership;
+                }
+              }
+            } catch { /* fail-open: keep default synchronous compile */ }
+            // Idempotent post-settlement cancel: deletes the retained program only
+            // when takeProgram() did not transfer it to the renderer.
+            try { refresh.cancel(); } catch { /* idempotent no-op */ }
+            checkDisposed('assembly');
+          } else if (raceState === 'failed') {
+            // Link already failed within budget: release handle and let the
+            // renderer run its default synchronous compile path unchanged.
+            if (shaderWarmup === refresh) {
+              shaderWarmup = null;
+              shaderWarmupGl = null;
+            }
+            try { refresh.cancel(); } catch { /* best-effort */ }
+            checkDisposed('assembly');
+          } else {
+            // Slow GPU link still pending after budget: hand the live handle to
+            // the renderer via a Symbol key (invisible to Object.keys/JSON/spread
+            // string filters, preserved by object spread into createWebGL2Renderer).
+            // `shaderWarmup` intentionally still references `refresh` so
+            // cleanupResources() can cancel an unclaimed link on teardown; once
+            // the renderer takes the program, handle.cancel() never deletes it.
+            if (rrPlain) {
+              assemblyOptions.rendererOptions = {
+                ...(rr && typeof rr === 'object' ? rr : {}),
+                [DEFERRED_PROGRAM_HANDLE_KEY]: refresh,
+              };
+            } else {
+              if (shaderWarmup === refresh) {
+                shaderWarmup = null;
+                shaderWarmupGl = null;
+              }
+              try { refresh.cancel(); } catch { /* best-effort */ }
+            }
+            checkDisposed('assembly');
+          }
         }
-        // Idempotent post-settlement cancel: deletes the retained program only
-        // when takeProgram() did not transfer it to the renderer.
-        try { refresh.cancel(); } catch { /* idempotent no-op */ }
-        checkDisposed('assembly');
       }
     }
     let created;
