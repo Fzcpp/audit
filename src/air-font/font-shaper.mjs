@@ -96,6 +96,32 @@ const MAX_CODE_POINT = 0x10ffff;
 const SHARED_WASM_STATE = new WeakMap();
 let nextGlobalFaceId = 1;
 
+// Cached views of wasm linear memory, keyed by the memory object so wrappers sharing one
+// instance reuse the same DataView / TypedArray objects. Every accessor reads the live
+// `memory.buffer` first and rebuilds the views only when that reference (or its byteLength)
+// changed: after memory.grow the previous buffer is detached and must never be touched.
+const MEMORY_VIEWS = new WeakMap();
+
+function memoryViewCache(memory) {
+  let cache = MEMORY_VIEWS.get(memory);
+  if (cache === undefined) {
+    cache = { buffer: null, byteLength: -1, dv: null, f32: null, u8: null, u32: null };
+    MEMORY_VIEWS.set(memory, cache);
+  }
+  const buffer = memory.buffer;
+  const byteLength = buffer.byteLength;
+  if (cache.dv === null || cache.buffer !== buffer || cache.byteLength !== byteLength) {
+    cache.buffer = buffer;
+    cache.byteLength = byteLength;
+    cache.dv = new DataView(buffer);
+    cache.u8 = new Uint8Array(buffer);
+    const wordAligned = (byteLength & 3) === 0;
+    cache.f32 = wordAligned ? new Float32Array(buffer) : null;
+    cache.u32 = wordAligned ? new Uint32Array(buffer) : null;
+  }
+  return cache;
+}
+
 function allocateFaceId() {
   const id = nextGlobalFaceId;
   nextGlobalFaceId += 1;
@@ -861,31 +887,29 @@ export class AirFontShaper {
     return fns;
   }
 
-  _dataViewFor(buffer) {
-    const len = buffer.byteLength;
-    if (this._viewBuffer !== buffer || this._viewBufferLen !== len || this._dvView === null) {
-      this._viewBuffer = buffer;
-      this._viewBufferLen = len;
-      this._dvView = new DataView(buffer);
-      this._f32View = null;
-    }
-    return this._dvView;
+  _memoryViews() {
+    const cache = memoryViewCache(this.memory);
+    this._viewBuffer = cache.buffer;
+    this._viewBufferLen = cache.byteLength;
+    this._dvView = cache.dv;
+    this._f32View = cache.f32;
+    return cache;
   }
 
   _readOutputFloats(result, outPtr, written) {
     if (written <= 0) return;
-    const buffer = this.memory.buffer;
-    if ((outPtr & 3) === 0 && (buffer.byteLength & 3) === 0 && outPtr + written * 4 <= buffer.byteLength) {
-      if (this._viewBuffer !== buffer || this._viewBufferLen !== buffer.byteLength) {
-        this._viewBuffer = buffer;
-        this._viewBufferLen = buffer.byteLength;
-        this._dvView = new DataView(buffer);
-        this._f32View = null;
+    const cache = this._memoryViews();
+    const buffer = cache.buffer;
+    const end = outPtr + written * 4;
+    if (outPtr >= 0 && end <= buffer.byteLength) {
+      if ((outPtr & 3) === 0 && cache.f32 !== null) {
+        const base = outPtr >>> 2;
+        const f32 = cache.f32;
+        for (let i = 0; i < written; i += 1) result[i] = f32[base + i];
+        return;
       }
-      if (this._f32View === null) this._f32View = new Float32Array(buffer);
-      const base = outPtr >>> 2;
-      const f32 = this._f32View;
-      for (let i = 0; i < written; i += 1) result[i] = f32[base + i];
+      const dv = cache.dv;
+      for (let i = 0; i < written; i += 1) result[i] = dv.getFloat32(outPtr + i * 4, true);
       return;
     }
     result.set(adapterCore.readRawFloat32(this.memory, outPtr, written), 0);
