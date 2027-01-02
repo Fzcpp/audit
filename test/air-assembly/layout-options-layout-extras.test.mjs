@@ -41,13 +41,10 @@ test('M462 layout extras: collectLayoutExtrasRow maps hook outputs into one type
   assert.equal(row.pseudoAfter, 'after-text');
 });
 
-test('M462 layout extras: collectLayoutExtrasRow degrades to unset on missing/throwing hooks', () => {
+test('M462 layout extras: missing hooks leave unset defaults while throwing hooks fail closed (ADR-037)', () => {
   const row = collectLayoutExtrasRow({ nodeType: 1 }, {
-    getMarginAuto() { throw new Error('boom'); },
     getTableSpan: 'not-a-function',
     getTextStyle() { return { fontStyle: 'bogus', lineHeightPx: Number.NaN }; },
-    getMathLengthDecomps() { throw new Error('boom'); },
-    getPseudoContent() { throw new Error('boom'); },
   }, { width: 100, height: 100 });
   assert.equal(row.marginAuto, 0);
   assert.equal(row.tableSpanCol, 0);
@@ -60,6 +57,25 @@ test('M462 layout extras: collectLayoutExtrasRow degrades to unset on missing/th
   const empty = collectLayoutExtrasRow(null, null);
   assert.equal(empty.marginAuto, 0);
   assert.deepEqual(empty.math, []);
+
+  const boom = new Error('boom');
+  const failingHooks = [
+    { getMarginAuto() { throw boom; } },
+    { getTableSpan() { throw boom; } },
+    { getTextStyle() { throw boom; } },
+    { getMathLengthDecomps() { throw boom; } },
+    { getPseudoContent() { throw boom; } },
+  ];
+  for (const hooks of failingHooks) {
+    assert.throws(
+      () => collectLayoutExtrasRow({ nodeType: 1 }, hooks, { width: 100, height: 100 }),
+      (err) => {
+        assert.equal(err.code, 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED');
+        assert.equal(err.cause, boom);
+        return true;
+      },
+    );
+  }
 });
 
 test('M462 layout extras: encodeLayoutExtrasStream emits the kernel word stream', () => {

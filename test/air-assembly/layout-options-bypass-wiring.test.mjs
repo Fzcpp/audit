@@ -185,20 +185,30 @@ test('M926 aspect-ratio drops CSS-wide/invalid values and never throws on hostil
   }, { viewport: VP });
   assert.equal(numeric.getAspectRatio(node, VP), '2');
 
+  const lookupBoom = new Error('boom-lookup');
   const throwingEntry = createResolverLayoutHooks({
-    _lookupSideEntry() { throw new Error('boom'); },
+    _lookupSideEntry() { throw lookupBoom; },
   }, { viewport: VP });
-  assert.equal(throwingEntry.getAspectRatio(node, VP), undefined, 'throwing lookup fails safe');
+  assert.throws(
+    () => throwingEntry.getAspectRatio(node, VP),
+    (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === lookupBoom,
+    'throwing lookup fails closed with typed cause',
+  );
 
+  const getterBoom = new Error('boom-effective-getter');
   const throwingGetter = createResolverLayoutHooks({
     _lookupSideEntry: () => Object.defineProperty({}, 'effective', {
-      get() { throw new Error('boom'); },
+      get() { throw getterBoom; },
     }),
   }, { viewport: VP });
-  assert.equal(throwingGetter.getAspectRatio(node, VP), undefined, 'throwing effective getter fails safe');
+  assert.throws(
+    () => throwingGetter.getAspectRatio(node, VP),
+    (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === getterBoom,
+    'throwing effective getter fails closed with typed cause',
+  );
 });
 
-test('M926 aspect-ratio: purpose-built resolver accessor wins; throwing accessor falls back to the side record', () => {
+test('M926 aspect-ratio: purpose-built resolver accessor wins; throwing accessor fails closed without side fallback', () => {
   const node = { nodeType: 1, tagName: 'DIV' };
   const sideEntry = { effective: new Map([['aspect-ratio', '3 / 4']]) };
   const accessorWins = createResolverLayoutHooks({
@@ -210,11 +220,18 @@ test('M926 aspect-ratio: purpose-built resolver accessor wins; throwing accessor
   }, { viewport: VP });
   assert.equal(accessorWins.getAspectRatio(node, VP), '16 / 9');
 
+  const boom = new Error('boom-accessor');
+  let sideCalls = 0;
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry: () => sideEntry,
-    getAspectRatio() { throw new Error('boom'); },
+    _lookupSideEntry: () => { sideCalls += 1; return sideEntry; },
+    getAspectRatio() { throw boom; },
   }, { viewport: VP });
-  assert.equal(throwing.getAspectRatio(node, VP), '3 / 4', 'throwing accessor falls back to the side record');
+  assert.throws(
+    () => throwing.getAspectRatio(node, VP),
+    (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === boom,
+    'throwing accessor fails closed instead of falling back to side record',
+  );
+  assert.equal(sideCalls, 0, 'side-record fallback path is never invoked');
 
   const objectForm = createResolverLayoutHooks({
     getAspectRatio: () => ({ width: 3, height: 4 }),
@@ -392,7 +409,7 @@ test('M926 align-content space-between reaches js-layout: wrapped lines spread t
   assert.equal(res.nodes.get(items[1]).y, 90, 'second wrapped line pinned to the cross-end');
 });
 
-test('M926 flex hooks drop auto/CSS-wide/invalid values and tolerate hostile records', () => {
+test('M926 flex hooks drop auto/CSS-wide/invalid values and fail closed on throwing lookups', () => {
   const node = { nodeType: 1, tagName: 'DIV' };
   const withEffective = (map) => createResolverLayoutHooks({
     _lookupSideEntry: () => ({ effective: map }),
@@ -410,13 +427,17 @@ test('M926 flex hooks drop auto/CSS-wide/invalid values and tolerate hostile rec
     'two-word baseline forms collapse like the engine keyword',
   );
 
+  const boom = new Error('boom-lookup');
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry() { throw new Error('boom'); },
+    _lookupSideEntry() { throw boom; },
   }, { viewport: VP });
-  assert.equal(throwing.getFlexStyle(node, VP), undefined);
-  assert.equal(throwing.getAlignSelf(node, VP), undefined);
-  assert.equal(throwing.getAlignContent(node, VP), undefined);
-  assert.equal(throwing.getFlexOrder(node, VP), undefined);
+  for (const fn of ['getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder']) {
+    assert.throws(
+      () => throwing[fn](node, VP),
+      (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === boom,
+      `${fn} fails closed`,
+    );
+  }
 });
 
 test('M926 resolver flex accessors win per field; side record fills the rest', () => {
@@ -436,15 +457,23 @@ test('M926 resolver flex accessors win per field; side record fills the rest', (
   assert.equal(accessorWins.getAlignSelf(node, VP), 'stretch');
   assert.equal(accessorWins.getFlexOrder(node, VP), 7);
 
+  const boom = new Error('boom-flex-accessor');
+  let sideCalls = 0;
   const throwing = createResolverLayoutHooks({
-    _lookupSideEntry: () => sideEntry,
-    getFlexStyle() { throw new Error('boom'); },
-    getAlignSelf() { throw new Error('boom'); },
-    getFlexOrder() { throw new Error('boom'); },
+    _lookupSideEntry: () => { sideCalls += 1; return sideEntry; },
+    getFlexStyle() { throw boom; },
+    getAlignSelf() { throw boom; },
+    getFlexOrder() { throw boom; },
+    getAlignContent() { throw boom; },
   }, { viewport: VP });
-  assert.deepEqual(throwing.getFlexStyle(node, VP), { alignSelf: 'flex-end', order: 3 });
-  assert.equal(throwing.getAlignSelf(node, VP), 'flex-end');
-  assert.equal(throwing.getFlexOrder(node, VP), 3);
+  for (const fn of ['getFlexStyle', 'getAlignSelf', 'getFlexOrder', 'getAlignContent']) {
+    assert.throws(
+      () => throwing[fn](node, VP),
+      (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === boom,
+      `${fn} throwing accessor fails closed`,
+    );
+  }
+  assert.equal(sideCalls, 0, 'side-record fallback is never consulted after accessor failure');
 
   const legacy = createResolverLayoutHooks({}, {});
   assert.equal(legacy.getFlexStyle, undefined, 'legacy resolver keeps the legacy hook shape');
@@ -541,7 +570,7 @@ test('M926 selective caller getAspectRatio hook leaves resolver ratios intact fo
   assert.equal(res.nodes.get(other).h, 120, 'hook returning undefined keeps the resolver 1/2 ratio (60 * 2)');
 });
 
-test('M926 never-throws when resolver / side table is absent or hostile', () => {
+test('M926 absent resolvers/side tables stay undefined while throwing resolvers/effective maps fail closed', () => {
   for (const resolver of [
     null,
     undefined,
@@ -550,8 +579,6 @@ test('M926 never-throws when resolver / side table is absent or hostile', () => 
     { _lookupSideEntry: () => ({}) },
     { _lookupSideEntry: () => ({ effective: null }) },
     { _lookupSideEntry: () => ({ effective: new Map() }) },
-    { _lookupSideEntry: () => ({ effective: { get() { throw new Error('boom'); } } }) },
-    { resolveNode: () => { throw new Error('boom'); }, _lookupSideEntry: () => null },
   ]) {
     const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
     const node = { nodeType: 1, tagName: 'DIV' };
@@ -562,9 +589,25 @@ test('M926 never-throws when resolver / side table is absent or hostile', () => 
       hooks.getAlignSelf?.(node, VP);
       hooks.getAlignContent?.(node, VP);
       hooks.getFlexOrder?.(node, VP);
-    }, `resolver ${typeof resolver} must fail safe`);
+    }, `resolver ${typeof resolver} absence path stays non-throwing`);
     if (typeof hooks.getAspectRatio === 'function') {
       assert.equal(hooks.getAspectRatio(node, VP), undefined);
+    }
+  }
+
+  const boom = new Error('boom');
+  for (const resolver of [
+    { _lookupSideEntry: () => ({ effective: { get() { throw boom; } } }) },
+    { resolveNode: () => { throw boom; }, _lookupSideEntry: () => null },
+  ]) {
+    const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+    const node = { nodeType: 1, tagName: 'DIV' };
+    for (const fn of ['getAspectRatio', 'getVerticalAlign', 'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder']) {
+      assert.throws(
+        () => hooks[fn](node, VP),
+        (err) => err.code === 'AIR_ASSEMBLY_LAYOUT_WASM_FAILED' && err.cause === boom,
+        `${fn} must fail closed on thrown fault`,
+      );
     }
   }
 
