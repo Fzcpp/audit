@@ -115,3 +115,21 @@ test('contract domain rejections still reach wx fail callbacks on the normal sin
   const bad = await new Promise((resolve) => fsm.stat({ path: '', success: () => resolve({ ok: true }), fail: resolve }));
   assert.equal(bad.errCode, 'WX_SHIM_INVALID_PATH');
 });
+
+test('async FS fail and complete payloads preserve the full untruncated errMsg text', () => {
+  const { wx } = mod.createWxEnv();
+  const fsm = wx.getFileSystemManager();
+  const seen = { fail: null, complete: null, success: 0 };
+  fsm.readFile({
+    filePath: 'missing.txt',
+    success: () => { seen.success += 1; },
+    fail: (e) => { seen.fail = e; },
+    complete: (e) => { seen.complete = e; },
+  });
+  assert.equal(seen.success, 0);
+  assert.ok(seen.fail, 'fail callback invoked');
+  assert.equal(seen.fail.errCode, 'WX_SHIM_FILE_NOT_FOUND');
+  assert.ok(seen.fail.errMsg.includes('no such file missing.txt'), `full message preserved, got: ${seen.fail.errMsg}`);
+  assert.equal(seen.fail.errMsg, 'readFile:fail no such file missing.txt');
+  assert.deepEqual(seen.complete, seen.fail, 'complete payload matches fail payload verbatim');
+});

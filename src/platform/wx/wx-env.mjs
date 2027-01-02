@@ -748,7 +748,7 @@ class ShimFileSystem {
     const okFs = (okPayload) => ({ fail: null, okPayload });
     const deliverFs = (cb, outcome) => {
       if (outcome.fail) {
-        outcome.fail.errMsg = `${cb.api}:fail ${outcome.fail.errMsg.slice(7)}`;
+        outcome.fail.errMsg = `${cb.api}:fail ${outcome.fail.errMsg.slice(6)}`;
         return done(cb, outcome.fail);
       }
       return done(cb, null, { ...outcome.okPayload, errMsg: `${cb.api}:ok` });
@@ -756,9 +756,10 @@ class ShimFileSystem {
     // M832: FS 写侧补齐共享核心——appendFileSync/mkdirSync/rmdirSync/
     // copyFile(Sync)/rename(Sync)/truncate(Sync)/saveFileSync/getFileInfoSync
     // 及 async copyFile/rename/truncate。核心返回领域错误记录 { msg, code }
-    // 或 null（不抛异常）：async 侧走 fail 回调、sync 侧抛 `<api>:fail ` 前缀
-    // 错误（cause 保留核心错误对象）；package 只读守卫双面同口径。
+    // 或 null（不抛异常）；package 只读守卫双面同口径。
     const coreErr = (msg, code) => ({ msg, code });
+    // sync 包装：把核心返回的 { msg, code } 转成 `<api>:fail <msg>` 错误对象，
+    // 保留 UPPER_SNAKE code/errCode，并以 cause 链到核心错误记录构造的 Error。
     const syncFail = (api, issue) => {
       const cause = new Error(issue.msg);
       cause.errCode = issue.code;
