@@ -57,72 +57,135 @@ function ensureTrailingSlash(url) {
   return text.endsWith('/') ? text : `${text}/`;
 }
 
+function inputError(message) {
+  const err = new Error(message);
+  err.code = 'SWEEP_INPUT_ERROR';
+  return err;
+}
+
 function resolveThresholds(rawThresholds) {
   if (rawThresholds === undefined || rawThresholds === null) return { ...DEFAULT_THRESHOLDS };
   if (!isPlainObject(rawThresholds)) {
-    throw new TypeError('thresholds must be a plain object');
+    throw inputError('thresholds must be a plain object');
   }
   const merged = { ...DEFAULT_THRESHOLDS };
   for (const [key, value] of Object.entries(rawThresholds)) {
     if (!Object.prototype.hasOwnProperty.call(THRESHOLD_RULES, key)) {
-      throw new RangeError(`unknown threshold key: ${key}`);
+      throw inputError(`unknown threshold key: ${key}`);
     }
     const rule = THRESHOLD_RULES[key];
     if (typeof value !== 'number' || !Number.isFinite(value) || value < rule.min || value > rule.max) {
-      throw new RangeError(`threshold ${key} must be a finite number in [${rule.min}, ${rule.max === Infinity ? 'Infinity' : rule.max}], got ${String(value)}`);
+      throw inputError(`threshold ${key} must be a finite number in [${rule.min}, ${rule.max === Infinity ? 'Infinity' : rule.max}], got ${String(value)}`);
     }
     merged[key] = value;
   }
   return merged;
 }
 
+function isPositiveFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 /**
- * Evaluate per-game informational pass criteria against resolved thresholds.
- * Failed/skipped captures never pass. `maxBoxDeltaPx === null` (no matched
- * boxes to compare) is recorded in notes and does not fake a box pass when
- * counts differ, while matching non-null box deltas must be <= limit.
+ * Pure pass/fail evaluation for one non-skipped game entry against resolved
+ * (or partial) thresholds. Fails closed (`pass: false` with explicit
+ * `passReasons`) on: capture failure, unmeasured/null diffRatio /
+ * inkLikeDiffRatio / maxBoxDeltaPx, any diffRatio/inkLike/box delta over
+ * threshold, non-zero `boxCountDelta`/`countDelta` (or explicit
+ * `matchedCount === 0`), any `originalPageErrors > 0` or `auditPageErrors > 0`,
+ * and blank `auditBlankRatio > maxBlankRatio`. Skipped entries return
+ * `pass: null` with a `skipped: ...` reason (summary-level `pass` is `false`
+ * whenever any game is skipped or not `pass === true`).
  */
 function evaluatePassFields(entry, thresholds) {
+  const th = resolveThresholds(thresholds);
+  const e = isPlainObject(entry) ? entry : {};
   const reasons = [];
-  if (entry.skipped) {
-    return { pass: null, passReasons: [`skipped: ${entry.skipped}`] };
+  if (e.skipped) {
+    return { pass: null, passReasons: [`skipped: ${e.skipped}`] };
   }
-  if (entry.ok !== true) {
-    return { pass: false, passReasons: [`capture failed: ${entry.error || 'unknown error'}`] };
+  if (e.ok !== true) {
+    return { pass: false, passReasons: [`capture failed: ${e.error || 'unknown error'}`] };
   }
-  if (entry.diffRatio === null || typeof entry.diffRatio !== 'number') {
-    reasons.push('diffRatio missing');
-  } else if (entry.diffRatio > thresholds.maxDiffRatio) {
-    reasons.push(`diffRatio ${entry.diffRatio} > ${thresholds.maxDiffRatio}`);
+  if (isPositiveFiniteNumber(e.diffRatio)) {
+    if (e.diffRatio > th.maxDiffRatio) reasons.push(`diffRatio ${e.diffRatio} > ${th.maxDiffRatio}`);
+  } else {
+    reasons.push('unmeasured-diffRatio');
   }
-  if (entry.inkLikeDiffRatio !== null && entry.inkLikeDiffRatio > thresholds.maxInkLikeDiffRatio) {
-    reasons.push(`inkLikeDiffRatio ${entry.inkLikeDiffRatio} > ${thresholds.maxInkLikeDiffRatio}`);
+  if (isPositiveFiniteNumber(e.inkLikeDiffRatio)) {
+    if (e.inkLikeDiffRatio > th.maxInkLikeDiffRatio) {
+      reasons.push(`inkLikeDiffRatio ${e.inkLikeDiffRatio} > ${th.maxInkLikeDiffRatio}`);
+    }
+  } else {
+    reasons.push('unmeasured-inkLikeDiffRatio');
   }
-  if (entry.maxBoxDeltaPx !== null && entry.maxBoxDeltaPx > thresholds.maxBoxDeltaPx) {
-    reasons.push(`maxBoxDeltaPx ${entry.maxBoxDeltaPx} > ${thresholds.maxBoxDeltaPx}`);
+  if (isPositiveFiniteNumber(e.maxBoxDeltaPx)) {
+    if (e.maxBoxDeltaPx > th.maxBoxDeltaPx) reasons.push(`maxBoxDeltaPx ${e.maxBoxDeltaPx} > ${th.maxBoxDeltaPx}`);
+  } else {
+    reasons.push('unmeasured-maxBoxDeltaPx');
   }
-  if (entry.auditBlankRatio !== null && entry.auditBlankRatio > thresholds.maxBlankRatio) {
-    reasons.push(`auditBlankRatio ${entry.auditBlankRatio} > ${thresholds.maxBlankRatio} (blank page suspect)`);
+
+  const rawCountDelta = e.boxCountDelta !== undefined && e.boxCountDelta !== null
+    ? e.boxCountDelta
+    : (e.countDelta !== undefined && e.countDelta !== null
+      ? e.countDelta
+      : (e.boxDelta && typeof e.boxDelta.countDelta === 'number' ? e.boxDelta.countDelta : null));
+  if (rawCountDelta !== null && rawCountDelta !== undefined && Number.isFinite(rawCountDelta) && rawCountDelta !== 0) {
+    reasons.push(`box-count-mismatch: countDelta=${rawCountDelta}`);
+  }
+  const matched = e.matchedCount !== undefined && e.matchedCount !== null
+    ? e.matchedCount
+    : (e.boxDelta && typeof e.boxDelta.matchedCount === 'number' ? e.boxDelta.matchedCount : undefined);
+  if (matched === 0) {
+    reasons.push('box-count-mismatch: matchedCount=0 (no matched visible boxes)');
+  }
+
+  if (typeof e.originalPageErrors === 'number' && Number.isFinite(e.originalPageErrors) && e.originalPageErrors > 0) {
+    reasons.push(`originalPageErrors=${e.originalPageErrors}`);
+  }
+  if (typeof e.auditPageErrors === 'number' && Number.isFinite(e.auditPageErrors) && e.auditPageErrors > 0) {
+    reasons.push(`auditPageErrors=${e.auditPageErrors}`);
+  }
+  if (isPositiveFiniteNumber(e.auditBlankRatio) && e.auditBlankRatio > th.maxBlankRatio) {
+    reasons.push(`auditBlankRatio ${e.auditBlankRatio} > ${th.maxBlankRatio} (blank page suspect)`);
   }
   return { pass: reasons.length === 0, passReasons: reasons };
 }
 
 /**
  * Build sweep targets from a `games.json` array or `{ games: [...] }` object.
- * Relative `url` / `auditUrl` resolve against `options.baseUrl` via `new URL`.
- * `options.onlyIds` (optional array) filters by exact game id.
- * `auditUrl` is `null` when absent unless `options.auditBaseUrl` is explicitly
- * passed (explicit CLI override only).
+ * Relative `url` / `auditUrl` resolve against `options.baseUrl` via `new URL`
+ * with `ensureTrailingSlash(baseUrl)` normalization. `options.onlyIds`
+ * (optional array) filters by exact game id. `auditUrl` is `null` when absent
+ * unless `options.auditBaseUrl` is explicitly passed (explicit override only).
+ * Throws `SWEEP_INPUT_ERROR` on invalid `baseUrl`/`auditBaseUrl` even for an
+ * empty games list, and on an empty resolved target list unless
+ * `options.allowEmpty === true`.
  */
 function buildGameTargets(gamesJson, options) {
   const opts = isPlainObject(options) ? options : {};
-  const baseUrl = opts.baseUrl ? String(opts.baseUrl) : DEFAULT_BASE_URL;
+  const rawBase = opts.baseUrl !== undefined && opts.baseUrl !== null ? String(opts.baseUrl) : DEFAULT_BASE_URL;
+  const baseUrl = ensureTrailingSlash(rawBase);
+  try {
+    new URL(baseUrl);
+  } catch {
+    throw inputError(`invalid baseUrl: ${JSON.stringify(rawBase)}`);
+  }
+  let auditBaseUrl = null;
+  if (opts.auditBaseUrl !== undefined && opts.auditBaseUrl !== null) {
+    auditBaseUrl = ensureTrailingSlash(String(opts.auditBaseUrl));
+    try {
+      new URL(auditBaseUrl);
+    } catch {
+      throw inputError(`invalid auditBaseUrl: ${JSON.stringify(opts.auditBaseUrl)}`);
+    }
+  }
   const list = Array.isArray(gamesJson)
     ? gamesJson
     : (isPlainObject(gamesJson) && Array.isArray(gamesJson.games) ? gamesJson.games : []);
 
   if (opts.onlyIds !== undefined && opts.onlyIds !== null && !Array.isArray(opts.onlyIds)) {
-    throw new TypeError('options.onlyIds must be an array when provided');
+    throw inputError('options.onlyIds must be an array when provided');
   }
   const onlySet = Array.isArray(opts.onlyIds) ? new Set(opts.onlyIds.map((id) => String(id))) : null;
 
@@ -132,14 +195,48 @@ function buildGameTargets(gamesJson, options) {
     const id = String(raw.id);
     if (onlySet && !onlySet.has(id)) continue;
     const title = raw.title !== undefined && raw.title !== null ? String(raw.title) : id;
-    const originalUrl = raw.url ? new URL(String(raw.url), baseUrl).href : null;
-    let auditUrl = raw.auditUrl ? new URL(String(raw.auditUrl), baseUrl).href : null;
-    if (!auditUrl && opts.auditBaseUrl) {
-      auditUrl = new URL(`${encodeURIComponent(id)}/index.html`, ensureTrailingSlash(opts.auditBaseUrl)).href;
+    let originalUrl = null;
+    let auditUrl = null;
+    try {
+      originalUrl = raw.url ? new URL(String(raw.url), baseUrl).href : null;
+      auditUrl = raw.auditUrl ? new URL(String(raw.auditUrl), baseUrl).href : null;
+    } catch (err) {
+      throw inputError(`invalid url/auditUrl for game ${id}: ${String(err && err.message ? err.message : err)}`);
+    }
+    if (!auditUrl && auditBaseUrl) {
+      auditUrl = new URL(`${encodeURIComponent(id)}/index.html`, auditBaseUrl).href;
     }
     targets.push({ id, title, originalUrl, auditUrl });
   }
-  return targets;
+  let finalTargets = targets;
+  if (opts.maxGames !== undefined && opts.maxGames !== null) {
+    const maxGames = Number(opts.maxGames);
+    if (!Number.isInteger(maxGames) || maxGames < 0) {
+      throw inputError(`maxGames must be a non-negative integer, got ${String(opts.maxGames)}`);
+    }
+    finalTargets = targets.slice(0, maxGames);
+  }
+  if (finalTargets.length === 0 && opts.allowEmpty !== true) {
+    throw inputError('no game targets resolved (empty games.json, non-matching onlyIds, or maxGames=0)');
+  }
+  return finalTargets;
+}
+
+function boxCoordOrNull(value) {
+  if (value === undefined || value === null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function extractBoxRect(box) {
+  if (!box || typeof box !== 'object' || Array.isArray(box)) return null;
+  const x = boxCoordOrNull(box.x !== undefined ? box.x : box.left);
+  const y = boxCoordOrNull(box.y !== undefined ? box.y : box.top);
+  const w = boxCoordOrNull(box.w !== undefined ? box.w : box.width);
+  const h = boxCoordOrNull(box.h !== undefined ? box.h : box.height);
+  if (x === null || y === null || w === null || h === null) return null;
+  return { x, y, w, h };
 }
 
 function isBoxVisible(box) {
@@ -147,22 +244,17 @@ function isBoxVisible(box) {
   if (box.visible === false || box.hidden === true || box.display === 'none' || box.visibility === 'hidden') {
     return false;
   }
-  const w = box.w !== undefined ? box.w : box.width;
-  const h = box.h !== undefined ? box.h : box.height;
-  if (w !== undefined && Number(w) <= 0) return false;
-  if (h !== undefined && Number(h) <= 0) return false;
-  return true;
-}
-
-function finiteCoord(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
+  const rect = extractBoxRect(box);
+  if (!rect) return false;
+  return rect.w > 0 && rect.h > 0;
 }
 
 /**
  * Compare visible boxes matched BY INDEX after filtering to visible boxes
- * (drops null/non-objects, `visible:false`, `hidden:true`, `display:'none'`,
- * `visibility:'hidden'`, and zero/negative `w` or `h` when present).
+ * with finite numeric x/y/w/h and positive w/h (drops null/non-objects,
+ * `visible:false`, `hidden:true`, `display:'none'`, `visibility:'hidden'`,
+ * non-finite/non-numeric x/y/w/h such as 'abc'/undefined/NaN/Infinity, and
+ * non-positive `w` or `h` — malformed coordinates are NEVER coerced to 0).
  *
  * - `countDelta` = `auditCount - originalCount` (signed visible count delta).
  * - `matchedCount` = `min(originalCount, auditCount)`.
@@ -173,8 +265,8 @@ function finiteCoord(value) {
  *   never fabricated `0` for an unmeasured comparison).
  */
 function compareBoxLists(originalBoxes, auditBoxes) {
-  const orig = (Array.isArray(originalBoxes) ? originalBoxes : []).filter(isBoxVisible);
-  const audit = (Array.isArray(auditBoxes) ? auditBoxes : []).filter(isBoxVisible);
+  const orig = (Array.isArray(originalBoxes) ? originalBoxes : []).filter(isBoxVisible).map(extractBoxRect);
+  const audit = (Array.isArray(auditBoxes) ? auditBoxes : []).filter(isBoxVisible).map(extractBoxRect);
   const matchedCount = Math.min(orig.length, audit.length);
   const countDelta = audit.length - orig.length;
   if (matchedCount === 0) {
@@ -197,14 +289,10 @@ function compareBoxLists(originalBoxes, auditBoxes) {
   for (let i = 0; i < matchedCount; i += 1) {
     const a = orig[i];
     const b = audit[i];
-    const ax = a.x !== undefined ? a.x : a.left;
-    const ay = a.y !== undefined ? a.y : a.top;
-    const bx = b.x !== undefined ? b.x : b.left;
-    const by = b.y !== undefined ? b.y : b.top;
-    const dx = Math.abs(finiteCoord(bx) - finiteCoord(ax));
-    const dy = Math.abs(finiteCoord(by) - finiteCoord(ay));
-    const dw = Math.abs(finiteCoord(b.w !== undefined ? b.w : b.width) - finiteCoord(a.w !== undefined ? a.w : a.width));
-    const dh = Math.abs(finiteCoord(b.h !== undefined ? b.h : b.height) - finiteCoord(a.h !== undefined ? a.h : a.height));
+    const dx = Math.abs(b.x - a.x);
+    const dy = Math.abs(b.y - a.y);
+    const dw = Math.abs(b.w - a.w);
+    const dh = Math.abs(b.h - a.h);
     if (dx > maxDx) maxDx = dx;
     if (dy > maxDy) maxDy = dy;
     if (dw > maxDw) maxDw = dw;
@@ -229,6 +317,14 @@ function nullableNumber(value) {
 
 function normalizeResultEntry(raw, thresholds) {
   const r = isPlainObject(raw) ? raw : {};
+  const boxCountDelta = r.boxCountDelta !== undefined && r.boxCountDelta !== null
+    ? (Number.isFinite(Number(r.boxCountDelta)) ? Number(r.boxCountDelta) : null)
+    : (r.countDelta !== undefined && r.countDelta !== null
+      ? (Number.isFinite(Number(r.countDelta)) ? Number(r.countDelta) : null)
+      : (r.boxDelta && typeof r.boxDelta.countDelta === 'number' ? r.boxDelta.countDelta : null));
+  const matchedCount = r.matchedCount !== undefined && r.matchedCount !== null
+    ? (Number.isFinite(Number(r.matchedCount)) ? Number(r.matchedCount) : null)
+    : (r.boxDelta && typeof r.boxDelta.matchedCount === 'number' ? r.boxDelta.matchedCount : null);
   const entry = {
     ...r,
     id: r.id !== undefined && r.id !== null ? String(r.id) : 'unknown',
@@ -236,6 +332,8 @@ function normalizeResultEntry(raw, thresholds) {
     diffRatio: nullableNumber(r.diffRatio),
     inkLikeDiffRatio: nullableNumber(r.inkLikeDiffRatio),
     maxBoxDeltaPx: nullableNumber(r.maxBoxDeltaPx),
+    boxCountDelta,
+    matchedCount,
     originalPageErrors: r.originalPageErrors === null || r.originalPageErrors === undefined
       ? null
       : (Number.isFinite(Number(r.originalPageErrors)) ? Number(r.originalPageErrors) : null),
@@ -258,10 +356,12 @@ function normalizeResultEntry(raw, thresholds) {
  * Aggregate per-game results into a reference sweep summary. Always returns
  * `windowValid: false` and `evidenceLayer: 'reference-sweep-nonexclusive'`.
  * `games` preserves input order and carries every required per-game field.
- * Counts satisfy `comparedCount + failedCount + skippedCount === totalGames`:
- * `comparedCount` = successfully compared non-skipped games; `failedCount` =
- * non-skipped games with `ok !== true`; skipped entries are reported via
- * `games[].skipped` and `pass: null` (never fake-passed).
+ * `comparedCount` = number of non-skipped games actually compared (`ok === true`);
+ * `failedCount` = non-skipped games that failed capture (`ok !== true`, non-skipped).
+ * Summary-level `pass` is `true` ONLY when `failedCount === 0`,
+ * `comparedCount > 0`, `skippedCount === 0`, and every game has `pass === true`
+ * (which itself requires 0 original/audit pageErrors and measured in-threshold
+ * diffs/boxes); otherwise `pass` is `false`. `windowValid` stays `false` always.
  */
 function summarizeSweepResults(results, options = {}) {
   const opts = isPlainObject(options) ? options : {};
@@ -271,8 +371,12 @@ function summarizeSweepResults(results, options = {}) {
   let comparedCount = 0;
   let failedCount = 0;
   let passCount = 0;
+  let skippedCount = 0;
   for (const game of games) {
-    if (game.skipped) continue;
+    if (game.skipped) {
+      skippedCount += 1;
+      continue;
+    }
     if (game.ok === true) {
       comparedCount += 1;
       if (game.pass === true) passCount += 1;
@@ -280,19 +384,122 @@ function summarizeSweepResults(results, options = {}) {
       failedCount += 1;
     }
   }
+  const pass = failedCount === 0
+    && comparedCount > 0
+    && skippedCount === 0
+    && games.length > 0
+    && games.every((g) => g.pass === true);
   return {
     windowValid: false,
     evidenceLayer: 'reference-sweep-nonexclusive',
+    pass,
     totalGames: games.length,
     comparedCount,
     failedCount,
     passCount,
+    skippedCount,
     games,
+  };
+}
+
+/**
+ * Pure blank-ratio sampler classifier (exported for unit tests, also inlined
+ * in spirit by `collectPageSnapshot`'s self-contained DOM sampler).
+ * Given sample point descriptors `{ bgColor, text, tag, hasBorder, hasImage }`,
+ * counts a point as non-white ink ONLY when:
+ *   - the effective (already ancestor-walked) background color parses to a
+ *     non-transparent (`alpha >= 0.05`) color whose r/g/b are NOT all >= 245;
+ *   - OR non-empty text is present at the point;
+ *   - OR a visible non-white border / background-image (`url(...)`, gradient)
+ *     is present.
+ * Bare `<canvas>`/`<svg>` tags with no non-white background/border/image do NOT
+ * count as ink on their own (avoids false non-blank on failed renders).
+ * Returns `{ nonWhite, samples, nonWhiteSampleRatio, blankRatio }` with
+ * `null` ratios when `samples === 0`.
+ */
+function parseCssColorRgba(text) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim().toLowerCase();
+  if (!s || s === 'transparent' || s === 'none') return null;
+  const m = /^rgba?\(\s*([0-9.]+%?)\s*[, ]\s*([0-9.]+%?)\s*[, ]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/.exec(s);
+  if (!m) return null;
+  const channel = (raw) => {
+    const val = raw.endsWith('%') ? parseFloat(raw) * 2.55 : parseFloat(raw);
+    return Number.isFinite(val) ? Math.max(0, Math.min(255, val)) : 0;
+  };
+  let alpha = 1;
+  if (m[4] !== undefined) {
+    alpha = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    if (!Number.isFinite(alpha)) alpha = 1;
+  }
+  return { r: channel(m[1]), g: channel(m[2]), b: channel(m[3]), a: alpha };
+}
+
+function classifyBlankSamples(points) {
+  const list = Array.isArray(points) ? points : [];
+  let nonWhite = 0;
+  for (const pt of list) {
+    const p = isPlainObject(pt) ? pt : {};
+    const bg = parseCssColorRgba(p.bgColor || p.effectiveBgColor);
+    const hasOpaqueInkBg = Boolean(bg && bg.a >= 0.05 && !(bg.r >= 245 && bg.g >= 245 && bg.b >= 245));
+    const hasText = typeof p.text === 'string' && p.text.trim().length > 0;
+    const border = parseCssColorRgba(p.borderColor);
+    const hasInkBorder = p.hasBorder === true || Boolean(
+      border && border.a >= 0.05 && !(border.r >= 245 && border.g >= 245 && border.b >= 245),
+    );
+    const hasImage = p.hasImage === true;
+    if (hasOpaqueInkBg || hasText || hasInkBorder || hasImage) nonWhite += 1;
+  }
+  const samples = list.length;
+  const ratio = samples > 0 ? nonWhite / samples : null;
+  return {
+    nonWhite,
+    samples,
+    nonWhiteSampleRatio: ratio,
+    blankRatio: ratio === null ? null : Math.min(1, Math.max(0, 1 - ratio)),
   };
 }
 
 function collectPageSnapshot(maxBoxes) {
   var limit = typeof maxBoxes === 'number' && maxBoxes > 0 ? maxBoxes : 200;
+  function parseRgba(text) {
+    if (!text || typeof text !== 'string') return null;
+    var s = text.trim().toLowerCase();
+    if (!s || s === 'transparent' || s === 'none') return null;
+    var m = s.match(/^rgba?\(\s*([0-9.]+%?)\s*[, ]\s*([0-9.]+%?)\s*[, ]\s*([0-9.]+%?)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/);
+    if (!m) return null;
+    function ch(v) {
+      var n = v.slice(-1) === '%' ? parseFloat(v) * 2.55 : parseFloat(v);
+      return isFinite(n) ? Math.max(0, Math.min(255, n)) : 0;
+    }
+    var a = 1;
+    if (m[4] !== undefined) {
+      a = m[4].slice(-1) === '%' ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+      if (!isFinite(a)) a = 1;
+    }
+    return { r: ch(m[1]), g: ch(m[2]), b: ch(m[3]), a: a };
+  }
+  function isInkBg(c) {
+    return Boolean(c && c.a >= 0.05 && !(c.r >= 245 && c.g >= 245 && c.b >= 245));
+  }
+  function effectiveBgInk(el) {
+    var node = el;
+    var depth = 0;
+    while (node && node.nodeType === 1 && depth < 40) {
+      var cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
+      if (cs) {
+        var bg = parseRgba(cs.backgroundColor);
+        if (isInkBg(bg)) return true;
+        var bgImg = cs.backgroundImage ? String(cs.backgroundImage) : '';
+        if (bgImg && bgImg !== 'none') return true;
+      }
+      if (node === document.body || node === document.documentElement) break;
+      node = node.parentElement;
+      depth++;
+    }
+    return false;
+  }
+
   var boxes = [];
   var els = document.querySelectorAll('body *');
   var vw = window.innerWidth || 0;
@@ -316,6 +523,7 @@ function collectPageSnapshot(maxBoxes) {
       h: Math.round(r.height * 100) / 100
     });
   }
+
   var nonWhite = 0;
   var samples = 0;
   var cols = 12;
@@ -328,11 +536,19 @@ function collectPageSnapshot(maxBoxes) {
       if (vw <= 0 || vh <= 0) continue;
       var hit = document.elementFromPoint(px, py);
       if (!hit) continue;
-      var htag = String(hit.tagName || '').toLowerCase();
       var hcs = window.getComputedStyle ? window.getComputedStyle(hit) : null;
-      var bg = hcs && hcs.backgroundColor ? String(hcs.backgroundColor) : '';
-      var transparentBg = bg === '' || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)';
-      if (htag === 'canvas' || htag === 'img' || htag === 'svg' || htag === 'video' || !transparentBg) {
+      if (hcs && (hcs.display === 'none' || hcs.visibility === 'hidden')) continue;
+      var txt = '';
+      try {
+        txt = (hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim();
+      } catch (e) {
+        txt = '';
+      }
+      var bTop = parseFloat(hcs && hcs.borderTopWidth ? hcs.borderTopWidth : '0') || 0;
+      var bStyle = hcs && hcs.borderTopStyle ? String(hcs.borderTopStyle) : 'none';
+      var hasBorder = bTop > 0 && bStyle !== 'none' && bStyle !== 'hidden' && isInkBg(parseRgba(hcs.borderTopColor));
+      var hasImg = Boolean(hcs && hcs.backgroundImage && hcs.backgroundImage !== 'none');
+      if (effectiveBgInk(hit) || txt.length > 0 || hasBorder || hasImg) {
         nonWhite++;
       }
     }
@@ -345,7 +561,7 @@ function collectPageSnapshot(maxBoxes) {
   }
   return {
     boxes: boxes,
-    nonWhiteSampleRatio: samples > 0 ? nonWhite / samples : 0,
+    nonWhiteSampleRatio: samples > 0 ? nonWhite / samples : null,
     textSample: textSample
   };
 }
@@ -557,6 +773,7 @@ function renderMarkdown(report, meta) {
   lines.push('');
   lines.push(`- windowValid: \`${report.windowValid}\` (non-exclusive reference window; pass flags informational only)`);
   lines.push(`- evidenceLayer: \`${report.evidenceLayer}\``);
+  lines.push(`- summary pass: \`${report.pass}\` (overall gate boolean, informational reference only since windowValid=false)`);
   lines.push(`- totalGames: ${report.totalGames} | comparedCount: ${report.comparedCount} | failedCount: ${report.failedCount} | passCount: ${report.passCount} | skippedCount: ${report.skippedCount}`);
   lines.push(`- baseUrl: \`${meta.baseUrl}\``);
   lines.push(`- viewport: \`${meta.viewport.width}x${meta.viewport.height}\` @ deviceScaleFactor=${meta.deviceScaleFactor}, settleMs=${meta.settleMs}`);
@@ -626,6 +843,8 @@ async function runGame(target, browser, settings, thresholds, computeImageDiff, 
       diffRatio: null,
       inkLikeDiffRatio: null,
       maxBoxDeltaPx: null,
+      boxCountDelta: null,
+      matchedCount: null,
       originalPageErrors: null,
       auditPageErrors: null,
       originalBlankRatio: null,
@@ -668,8 +887,8 @@ async function runGame(target, browser, settings, thresholds, computeImageDiff, 
       fs.writeFileSync(path.join(outDir, diffPng), diffBytes);
     }
 
-    const notes = [];
-    if (boxDelta.countDelta !== 0) notes.push(`visible box count delta=${boxDelta.countDelta}`);
+    const notes = [`boxCountDelta=${boxDelta.countDelta} (audit - original visible boxes)`];
+    if (boxDelta.countDelta !== 0) notes.push(`visible box count mismatch: countDelta=${boxDelta.countDelta}`);
     if (boxDelta.matchedCount === 0) notes.push('no matched visible boxes (box delta unmeasured)');
     if (orig.pageErrors.length > 0) notes.push(`original pageErrors=${orig.pageErrors.length}`);
     if (audit.pageErrors.length > 0) notes.push(`audit pageErrors=${audit.pageErrors.length}`);
@@ -690,6 +909,9 @@ async function runGame(target, browser, settings, thresholds, computeImageDiff, 
       diffPixels: diff.diffPixels,
       inkLikeDiffRatio: diff.inkLikeDiffRatio,
       maxBoxDeltaPx: boxDelta.maxAbsDeltaPx,
+      boxCountDelta: boxDelta.countDelta,
+      countDelta: boxDelta.countDelta,
+      matchedCount: boxDelta.matchedCount,
       boxDelta,
       originalPageErrors: orig.pageErrors.length,
       auditPageErrors: audit.pageErrors.length,
@@ -716,6 +938,8 @@ async function runGame(target, browser, settings, thresholds, computeImageDiff, 
       diffRatio: null,
       inkLikeDiffRatio: null,
       maxBoxDeltaPx: null,
+      boxCountDelta: null,
+      matchedCount: null,
       originalPageErrors: meta.originalPageErrors,
       auditPageErrors: meta.auditPageErrors,
       originalBlankRatio: meta.originalBlankRatio,
@@ -734,7 +958,19 @@ async function runGame(target, browser, settings, thresholds, computeImageDiff, 
 async function runSweep(options, deps) {
   const opts = isPlainObject(options) ? options : {};
   const d = isPlainObject(deps) ? deps : {};
-  const baseUrl = opts.baseUrl ? String(opts.baseUrl) : DEFAULT_BASE_URL;
+  const baseUrl = ensureTrailingSlash(opts.baseUrl ? String(opts.baseUrl) : DEFAULT_BASE_URL);
+  try {
+    new URL(baseUrl);
+  } catch {
+    throw inputError(`invalid baseUrl: ${JSON.stringify(opts.baseUrl)}`);
+  }
+  if (opts.auditBaseUrl !== undefined && opts.auditBaseUrl !== null) {
+    try {
+      new URL(ensureTrailingSlash(String(opts.auditBaseUrl)));
+    } catch {
+      throw inputError(`invalid auditBaseUrl: ${JSON.stringify(opts.auditBaseUrl)}`);
+    }
+  }
   const thresholds = resolveThresholds(opts.thresholds);
   const viewport = isPlainObject(opts.viewport) ? opts.viewport : {};
   const width = Number.isInteger(viewport.width) && viewport.width > 0 ? viewport.width : DEFAULT_VIEWPORT.width;
@@ -753,7 +989,12 @@ async function runSweep(options, deps) {
 
   let gamesJson = opts.gamesJson !== undefined ? opts.gamesJson : null;
   if (gamesJson === null && opts.gamesJsonPath) {
-    gamesJson = JSON.parse(fs.readFileSync(path.resolve(String(opts.gamesJsonPath)), 'utf8'));
+    const rawText = fs.readFileSync(path.resolve(String(opts.gamesJsonPath)), 'utf8');
+    try {
+      gamesJson = JSON.parse(rawText);
+    } catch (err) {
+      throw inputError(`invalid games.json at ${opts.gamesJsonPath}: ${String(err && err.message ? err.message : err)}`);
+    }
   }
   if (gamesJson === null) {
     const gamesUrl = new URL('games.json', ensureTrailingSlash(baseUrl)).href;
@@ -764,13 +1005,17 @@ async function runSweep(options, deps) {
     baseUrl,
     onlyIds: opts.onlyIds,
     auditBaseUrl: opts.auditBaseUrl,
+    allowEmpty: opts.allowEmpty === true,
   });
   if (opts.maxGames !== undefined && opts.maxGames !== null) {
     const maxGames = Number(opts.maxGames);
     if (!Number.isInteger(maxGames) || maxGames < 0) {
-      throw new RangeError(`maxGames must be a non-negative integer, got ${String(opts.maxGames)}`);
+      throw inputError(`maxGames must be a non-negative integer, got ${String(opts.maxGames)}`);
     }
     targets = targets.slice(0, maxGames);
+  }
+  if (targets.length === 0 && opts.allowEmpty !== true) {
+    throw inputError('resolved game target list is empty (check onlyIds or maxGames)');
   }
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -786,11 +1031,14 @@ async function runSweep(options, deps) {
 
   let browser = null;
   const rawResults = [];
+  const needsBrowser = targets.some((t) => Boolean(t.auditUrl));
   try {
-    browser = typeof d.browserFactory === 'function'
-      ? await d.browserFactory(launchOptions)
-      : await resolveChromium(opts.playwrightFrom).launch(launchOptions);
-    if (!browser) throw new Error('browser launch returned no browser instance');
+    if (needsBrowser) {
+      browser = typeof d.browserFactory === 'function'
+        ? await d.browserFactory(launchOptions)
+        : await resolveChromium(opts.playwrightFrom).launch(launchOptions);
+      if (!browser) throw new Error('browser launch returned no browser instance');
+    }
     for (const target of targets) {
       rawResults.push(await runGame(target, browser, settings, thresholds, computeImageDiff, outDir));
     }
@@ -801,7 +1049,6 @@ async function runSweep(options, deps) {
   const summary = summarizeSweepResults(rawResults, { thresholds });
   const report = {
     ...summary,
-    skippedCount: summary.games.filter((g) => Boolean(g.skipped)).length,
     baseUrl,
     viewport: { width, height },
     deviceScaleFactor,
@@ -832,7 +1079,7 @@ Options:
   --playwright-from <dir>  Directory to resolve Playwright from (read-only)
   --audit-base <url>       Explicit fallback base for games missing auditUrl
   --headed                 Launch headed Chrome (default: headless)
-  --fail-on-diff           Exit 1 if failedCount>0 or any game has pass=false
+  --fail-on-diff           Exit 1 if summary pass !== true (failed/empty/skipped/unmeasured)
   --help, -h               Show this help and exit without launching Chrome
 `;
 
@@ -937,14 +1184,15 @@ async function mainCli(argv) {
   try {
     const report = await runSweep(parsed.options, {});
     process.stdout.write(`${renderConsoleTable(report)}\n`);
-    process.stdout.write(`\nSummary: total=${report.totalGames} compared=${report.comparedCount} failed=${report.failedCount} pass=${report.passCount} skipped=${report.skippedCount} windowValid=${report.windowValid}\n`);
+    process.stdout.write(`\nSummary: pass=${report.pass} total=${report.totalGames} compared=${report.comparedCount} failed=${report.failedCount} passCount=${report.passCount} skipped=${report.skippedCount} windowValid=${report.windowValid}\n`);
     process.stdout.write(`Wrote ${path.join(path.resolve(parsed.options.outDir), 'sweep-report.json')} and TRACKB-SWEEP.md\n`);
-    if (parsed.failOnDiff && (report.failedCount > 0 || report.games.some((g) => g.pass === false))) {
+    if (parsed.failOnDiff && report.pass !== true) {
       process.exitCode = 1;
     }
   } catch (err) {
     process.stderr.write(`[online-sweep] sweep failed: ${String(err && err.stack ? err.stack : err)}\n`);
-    process.exitCode = 1;
+    const inputCodes = new Set(['SWEEP_INPUT_ERROR', 'ENOENT', 'EISDIR', 'ENOTDIR', 'ERR_INVALID_URL']);
+    process.exitCode = err && (inputCodes.has(err.code) || err instanceof SyntaxError) ? 2 : 1;
   }
 }
 
@@ -955,4 +1203,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   });
 }
 
-export { buildGameTargets, compareBoxLists, summarizeSweepResults, runSweep };
+export {
+  buildGameTargets,
+  classifyBlankSamples,
+  compareBoxLists,
+  evaluatePassFields,
+  mainCli,
+  runSweep,
+  summarizeSweepResults,
+};
