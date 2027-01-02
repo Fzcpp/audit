@@ -7,9 +7,10 @@
  *   `${USER_DATA_PATH || "tmp"}/__audit_fonts/<familySanitized>-<fnv1a>.ttf`
  *   through FileSystemManager (writeFileSync, else async writeFile) and calls
  *   `wx.loadFont(filePath)`.
- * - A non-empty string returned by wx.loadFont becomes the registered family;
- *   when wx.loadFont returns null/empty the fallback is `options.registeredFamily || family`
- *   (per the wx host contract; never throws on wx's documented null failure).
+ * - A non-empty string returned by wx.loadFont becomes the registered family.
+ *   Missing wx.loadFont, a null/empty return, or a thrown wx.loadFont / FS / mkdir
+ *   error fails closed with `WxGlyphRasterError` (never substituting
+ *   `options.registeredFamily` or `family` on a load failure).
  * - The requested family -> registered family mapping lives in a per-wx state
  *   map (or `options.fontRegistry` Map when injected) so rasterizeWxGlyph uses
  *   the family string wx actually registered.
@@ -33,12 +34,13 @@
  *   its page buffer). Pass `reuseCanvas: false` for a stable canvas per glyph.
  * - Font string: `${style} ${weight} ${sizePx}px "${registeredOrRequestedFamily}"`
  *   (same shorthand shape as browser-glyph-rasterizer's buildGlyphFontString).
- * - Measures `String.fromCodePoint(codePoint)` with ctx.measureText; a
- *   non-finite `width` is an explicit error (never silently fabricated).
+ * - Measures `String.fromCodePoint(codePoint)` with ctx.measureText; a thrown
+ *   measure/draw/readback or metric-getter error or non-finite `width` fails
+ *   closed with `WxGlyphRasterError` (never a blank bitmap or fabricated advance).
  *   Bitmap bounds come from the real ink box (`actualBoundingBoxLeft/Right/
- *   Ascent/Descent`, with documented fallbacks: `fontBoundingBoxAscent/Descent`
- *   then `options.metrics.ascent/descent`); missing ascent with no fallback is
- *   an explicit error.
+ *   Ascent/Descent`, with documented metric sources: `fontBoundingBoxAscent/Descent`
+ *   then explicit `options.metrics.ascent/descent` for absent fields); missing
+ *   ascent with no metric source is an explicit error.
  *
  * Anchor convention (matches `browser-glyph-rasterizer` + `glyph-atlas`
  * `addGlyphFromPlatform` / `emitGlyphQuads`):
@@ -84,6 +86,8 @@ export const WX_GLYPH_ERROR_CODES = Object.freeze({
   INVALID_MEASURE: 'WX_GLYPH_INVALID_MEASURE',
   INVALID_PIXELS: 'WX_GLYPH_INVALID_PIXELS',
   GLYPH_TOO_LARGE: 'WX_GLYPH_TOO_LARGE',
+  REGISTRY_FAILED: 'WX_GLYPH_REGISTRY_FAILED',
+  DRAW_FAILED: 'WX_GLYPH_DRAW_FAILED',
 });
 
 export class WxGlyphRasterError extends Error {
@@ -119,14 +123,6 @@ function describeError(err) {
   return String(err);
 }
 
-function isAlreadyExistsError(err) {
-  if (!err || typeof err !== 'object') return false;
-  const code = err.errCode !== undefined ? err.errCode : err.code;
-  if (code === 'WX_SHIM_DIR_EXISTS' || code === 'EEXIST') return true;
-  const msg = `${typeof err.message === 'string' ? err.message : ''} ${typeof err.errMsg === 'string' ? err.errMsg : ''}`.toLowerCase();
-  return msg.includes('already exists') || msg.includes('file exists');
-}
-
 /**
  * Pure-JS FNV-1a 32-bit hash as 8 lowercase hex chars.
  * @param {Uint8Array} bytes
@@ -152,33 +148,16 @@ export function sanitizeFontFamilyForFile(family) {
   return s || 'font';
 }
 
-function isDetachedBuffer(buffer) {
-  try {
-    new DataView(buffer, 0, 0);
-    return false;
-  } catch {
-    return true;
-  }
-}
-
 function normalizeFontBytes(bytes) {
   if (bytes instanceof Uint8Array) {
-    if (isDetachedBuffer(bytes.buffer)) {
-      throw new TypeError('loadWxFontBytes: bytes buffer is detached');
-    }
+    new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     return bytes;
   }
   if (bytes instanceof ArrayBuffer
     || (bytes !== null && typeof bytes === 'object' && Object.prototype.toString.call(bytes) === '[object ArrayBuffer]')) {
-    if (isDetachedBuffer(bytes)) {
-      throw new TypeError('loadWxFontBytes: bytes buffer is detached');
-    }
     return new Uint8Array(bytes);
   }
   if (ArrayBuffer.isView(bytes)) {
-    if (isDetachedBuffer(bytes.buffer)) {
-      throw new TypeError('loadWxFontBytes: bytes buffer is detached');
-    }
     return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
   throw new TypeError('loadWxFontBytes: bytes must be a Uint8Array, ArrayBuffer or ArrayBufferView');
@@ -207,12 +186,17 @@ export function resolveWxRegisteredFamily(wx, family, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const reg = opts.fontRegistry;
   if (reg && typeof reg.get === 'function') {
+    let hit;
     try {
-      const hit = normalizeRegisteredFamilyValue(reg.get(name));
-      if (hit) return hit;
-    } catch {
-      // Hostile/injected map getter: fall through to per-wx state.
+      hit = normalizeRegisteredFamilyValue(reg.get(name));
+    } catch (err) {
+      throw new WxGlyphRasterError(
+        `resolveWxRegisteredFamily: fontRegistry.get failed for "${name}": ${describeError(err)}`,
+        WX_GLYPH_ERROR_CODES.REGISTRY_FAILED,
+        err,
+      );
     }
+    if (hit) return hit;
   }
   const state = getWxState(wx);
   if (state) {
@@ -242,23 +226,21 @@ function resolveFontBaseDir(wx, options) {
 }
 
 function ensureDirectory(fs, dir) {
-  try {
-    if (typeof fs.mkdirSync === 'function') {
-      fs.mkdirSync(dir, true);
-      return;
-    }
-    if (typeof fs.mkdir === 'function') {
-      try {
-        fs.mkdir({ dirPath: dir, recursive: true, success() {}, fail() {} });
-      } catch {
-        // async mkdir failure surfaces through the write below.
-      }
-    }
-  } catch (err) {
-    if (!isAlreadyExistsError(err)) {
-      // Non-exists mkdir errors surface through the write call (clean failure).
-    }
+  if (typeof fs.mkdirSync === 'function') {
+    fs.mkdirSync(dir, true);
+    return null;
   }
+  if (typeof fs.mkdir === 'function') {
+    return new Promise((resolve, reject) => {
+      fs.mkdir({
+        dirPath: dir,
+        recursive: true,
+        success() { resolve(); },
+        fail(err) { reject(err || new Error('mkdir failed')); },
+      });
+    });
+  }
+  return null;
 }
 
 function writeBytesToFs(fs, filePath, bytes) {
@@ -271,40 +253,33 @@ function writeBytesToFs(fs, filePath, bytes) {
   }
   if (typeof fs.writeFile === 'function') {
     return new Promise((resolve, reject) => {
-      let settled = false;
-      const finish = (err) => {
-        if (settled) return;
-        settled = true;
-        if (err) reject(err);
-        else resolve();
-      };
-      try {
-        fs.writeFile({
-          filePath,
-          data,
-          success() { finish(null); },
-          fail(err) { finish(err || new Error('writeFile failed')); },
-        });
-      } catch (err) {
-        finish(err);
-      }
+      fs.writeFile({
+        filePath,
+        data,
+        success() { resolve(); },
+        fail(err) { reject(err || new Error('writeFile failed')); },
+      });
     });
   }
   throw new Error('FileSystemManager.writeFileSync/writeFile is unavailable');
 }
 
 function recordFontRegistration(wx, familyName, entry, options) {
-  const state = getWxState(wx);
-  if (state) state.fonts.set(familyName, entry);
   const reg = options && options.fontRegistry;
   if (reg && typeof reg.set === 'function') {
     try {
       reg.set(familyName, entry.registeredFamily);
       if (entry.registeredFamily !== familyName) reg.set(entry.registeredFamily, entry.registeredFamily);
-    } catch {
-      // Injected registry is caller-owned; ignore hostile set failures.
+    } catch (err) {
+      throw new WxGlyphRasterError(
+        `loadWxFontBytes: fontRegistry.set failed for "${familyName}": ${describeError(err)}`,
+        WX_GLYPH_ERROR_CODES.REGISTRY_FAILED,
+        err,
+      );
     }
   }
+  const state = getWxState(wx);
+  if (state) state.fonts.set(familyName, entry);
 }
 
 /**
@@ -352,7 +327,15 @@ export async function loadWxFontBytes(wx, family, bytes, options = {}) {
   const work = (async () => {
     let fs = null;
     if (typeof wx.getFileSystemManager === 'function') {
-      try { fs = wx.getFileSystemManager(); } catch { fs = null; }
+      try {
+        fs = wx.getFileSystemManager();
+      } catch (err) {
+        throw new WxGlyphRasterError(
+          `loadWxFontBytes: wx.getFileSystemManager() threw: ${describeError(err)}`,
+          WX_GLYPH_ERROR_CODES.FS_UNAVAILABLE,
+          err,
+        );
+      }
     }
     if (!fs || (typeof fs.writeFileSync !== 'function' && typeof fs.writeFile !== 'function')) {
       throw new WxGlyphRasterError(
@@ -361,7 +344,8 @@ export async function loadWxFontBytes(wx, family, bytes, options = {}) {
       );
     }
     try {
-      ensureDirectory(fs, dir);
+      const dirReady = ensureDirectory(fs, dir);
+      if (dirReady && typeof dirReady.then === 'function') await dirReady;
       const maybePromise = writeBytesToFs(fs, filePath, fontBytes);
       if (maybePromise && typeof maybePromise.then === 'function') await maybePromise;
     } catch (err) {
@@ -371,14 +355,7 @@ export async function loadWxFontBytes(wx, family, bytes, options = {}) {
         err,
       );
     }
-    const fallbackFamily = typeof options.registeredFamily === 'string' && options.registeredFamily.trim().length > 0
-      ? options.registeredFamily.trim()
-      : null;
     if (typeof wx.loadFont !== 'function') {
-      if (fallbackFamily) {
-        recordFontRegistration(wx, familyName, { hash, filePath, registeredFamily: fallbackFamily }, options);
-        return Object.freeze({ family: fallbackFamily });
-      }
       throw new WxGlyphRasterError(
         'loadWxFontBytes: wx.loadFont is unavailable on this wx host',
         WX_GLYPH_ERROR_CODES.LOADFONT_UNAVAILABLE,
@@ -394,14 +371,13 @@ export async function loadWxFontBytes(wx, family, bytes, options = {}) {
         err,
       );
     }
-    let registeredFamily;
-    if (typeof returned === 'string' && returned.trim().length > 0) {
-      registeredFamily = returned.trim();
-    } else if (fallbackFamily) {
-      registeredFamily = fallbackFamily;
-    } else {
-      registeredFamily = familyName;
+    if (typeof returned !== 'string' || returned.trim().length === 0) {
+      throw new WxGlyphRasterError(
+        `loadWxFontBytes: wx.loadFont returned no family name for ${filePath} (refusing to substitute a fallback family)`,
+        WX_GLYPH_ERROR_CODES.LOADFONT_FAILED,
+      );
     }
+    const registeredFamily = returned.trim();
     recordFontRegistration(wx, familyName, { hash, filePath, registeredFamily }, options);
     return Object.freeze({ family: registeredFamily });
   })();
@@ -427,8 +403,12 @@ function normalizeFontDescriptor(font) {
     weightRaw = font.weight;
     styleRaw = font.style;
     sizePx = font.sizePx;
-  } catch {
-    throw new TypeError('WxGlyphRaster.rasterizeGlyph: font.family must be a non-empty string');
+  } catch (err) {
+    throw new WxGlyphRasterError(
+      `WxGlyphRaster.rasterizeGlyph: font descriptor property read failed: ${describeError(err)}`,
+      WX_GLYPH_ERROR_CODES.INVALID_FONT,
+      err,
+    );
   }
   const family = typeof familyText === 'string' ? familyText.trim() : '';
   if (!family) {
@@ -549,12 +529,8 @@ function resolveGlyphCanvas(wx, canvasFactory, options) {
 
 function safeNumberFrom(source, key) {
   if (!source || typeof source !== 'object') return null;
-  try {
-    const value = source[key];
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
+  const value = source[key];
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 function firstFiniteNumber(candidates) {
@@ -587,7 +563,16 @@ export function rasterizeWxGlyph(wx, canvasFactory, codePoint, font, options = {
   if (typeof canvas.getContext !== 'function') {
     throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: glyph canvas has no getContext()', WX_GLYPH_ERROR_CODES.CANVAS_UNAVAILABLE);
   }
-  let ctx = canvas.getContext('2d');
+  let ctx;
+  try {
+    ctx = canvas.getContext('2d');
+  } catch (err) {
+    throw new WxGlyphRasterError(
+      `WxGlyphRaster.rasterizeGlyph: canvas.getContext('2d') threw: ${describeError(err)}`,
+      WX_GLYPH_ERROR_CODES.CONTEXT_UNAVAILABLE,
+      err,
+    );
+  }
   if (!ctx) {
     throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: 2D context unavailable on wx canvas', WX_GLYPH_ERROR_CODES.CONTEXT_UNAVAILABLE);
   }
@@ -599,52 +584,56 @@ export function rasterizeWxGlyph(wx, canvasFactory, codePoint, font, options = {
   ctx.textAlign = 'left';
   const text = String.fromCodePoint(codePoint);
   let metrics;
+  let measureWidth;
+  let actualLeft;
+  let actualRight;
+  let actualAscent;
+  let actualDescent;
   try {
     metrics = ctx.measureText(text);
+    if (!metrics || typeof metrics !== 'object') {
+      throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: measureText returned no metrics object', WX_GLYPH_ERROR_CODES.INVALID_MEASURE);
+    }
+    measureWidth = safeNumberFrom(metrics, 'width');
+    const extraMetrics = options.metrics && typeof options.metrics === 'object' ? options.metrics : {};
+    actualLeft = firstFiniteNumber([
+      [metrics, 'actualBoundingBoxLeft'],
+      [extraMetrics, 'actualBoundingBoxLeft'],
+      [extraMetrics, 'left'],
+    ]);
+    actualRight = firstFiniteNumber([
+      [metrics, 'actualBoundingBoxRight'],
+      [extraMetrics, 'actualBoundingBoxRight'],
+      [extraMetrics, 'right'],
+    ]);
+    actualAscent = firstFiniteNumber([
+      [metrics, 'actualBoundingBoxAscent'],
+      [metrics, 'fontBoundingBoxAscent'],
+      [extraMetrics, 'ascent'],
+      [extraMetrics, 'ascentPx'],
+      [extraMetrics, 'actualBoundingBoxAscent'],
+    ]);
+    actualDescent = firstFiniteNumber([
+      [metrics, 'actualBoundingBoxDescent'],
+      [metrics, 'fontBoundingBoxDescent'],
+      [extraMetrics, 'descent'],
+      [extraMetrics, 'descentPx'],
+      [extraMetrics, 'actualBoundingBoxDescent'],
+    ]);
   } catch (err) {
+    if (err instanceof WxGlyphRasterError) throw err;
     throw new WxGlyphRasterError(
-      `WxGlyphRaster.rasterizeGlyph: measureText threw for U+${codePoint.toString(16).toUpperCase()}: ${describeError(err)}`,
+      `WxGlyphRaster.rasterizeGlyph: measureText or metric read failed for U+${codePoint.toString(16).toUpperCase()}: ${describeError(err)}`,
       WX_GLYPH_ERROR_CODES.INVALID_MEASURE,
       err,
     );
   }
-  if (!metrics || typeof metrics !== 'object') {
-    throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: measureText returned no metrics object', WX_GLYPH_ERROR_CODES.INVALID_MEASURE);
-  }
-  const measureWidth = safeNumberFrom(metrics, 'width');
   if (measureWidth === null || measureWidth < 0) {
-    let rawWidth;
-    try { rawWidth = metrics.width; } catch { rawWidth = '<throwing getter>'; }
     throw new WxGlyphRasterError(
-      `WxGlyphRaster.rasterizeGlyph: measureText returned non-finite width ${String(rawWidth)} for U+${codePoint.toString(16).toUpperCase()} (refusing to fabricate a glyph advance)`,
+      `WxGlyphRaster.rasterizeGlyph: measureText returned non-finite width ${String(metrics.width)} for U+${codePoint.toString(16).toUpperCase()} (refusing to fabricate a glyph advance)`,
       WX_GLYPH_ERROR_CODES.INVALID_MEASURE,
     );
   }
-  const extraMetrics = options.metrics && typeof options.metrics === 'object' ? options.metrics : {};
-  const actualLeft = firstFiniteNumber([
-    [metrics, 'actualBoundingBoxLeft'],
-    [extraMetrics, 'actualBoundingBoxLeft'],
-    [extraMetrics, 'left'],
-  ]);
-  const actualRight = firstFiniteNumber([
-    [metrics, 'actualBoundingBoxRight'],
-    [extraMetrics, 'actualBoundingBoxRight'],
-    [extraMetrics, 'right'],
-  ]);
-  const actualAscent = firstFiniteNumber([
-    [metrics, 'actualBoundingBoxAscent'],
-    [metrics, 'fontBoundingBoxAscent'],
-    [extraMetrics, 'ascent'],
-    [extraMetrics, 'ascentPx'],
-    [extraMetrics, 'actualBoundingBoxAscent'],
-  ]);
-  const actualDescent = firstFiniteNumber([
-    [metrics, 'actualBoundingBoxDescent'],
-    [metrics, 'fontBoundingBoxDescent'],
-    [extraMetrics, 'descent'],
-    [extraMetrics, 'descentPx'],
-    [extraMetrics, 'actualBoundingBoxDescent'],
-  ]);
   if (actualAscent === null) {
     throw new WxGlyphRasterError(
       'WxGlyphRaster.rasterizeGlyph: measureText returned no actualBoundingBoxAscent/fontBoundingBoxAscent and options.metrics.ascent was not provided (refusing to fabricate glyph ascent)',
@@ -680,19 +669,34 @@ export function rasterizeWxGlyph(wx, canvasFactory, codePoint, font, options = {
   // re-apply font/text state AFTER setting width/height.
   canvas.width = width;
   canvas.height = height;
-  if (typeof canvas.getContext === 'function') {
-    const fresh = canvas.getContext('2d');
-    if (fresh) ctx = fresh;
+  let fresh;
+  try {
+    fresh = canvas.getContext('2d');
+  } catch (err) {
+    throw new WxGlyphRasterError(
+      `WxGlyphRaster.rasterizeGlyph: canvas.getContext('2d') after resize threw: ${describeError(err)}`,
+      WX_GLYPH_ERROR_CODES.CONTEXT_UNAVAILABLE,
+      err,
+    );
   }
-  if (!ctx || typeof ctx.fillText !== 'function') {
+  if (!fresh || typeof fresh.fillText !== 'function') {
     throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: 2D context unavailable on resized wx canvas', WX_GLYPH_ERROR_CODES.CONTEXT_UNAVAILABLE);
   }
+  ctx = fresh;
   ctx.font = fontString;
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   ctx.fillStyle = typeof options.color === 'string' && options.color.length > 0 ? options.color : '#ffffff';
   if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, width, height);
-  ctx.fillText(text, bearingX, baselineY);
+  try {
+    ctx.fillText(text, bearingX, baselineY);
+  } catch (err) {
+    throw new WxGlyphRasterError(
+      `WxGlyphRaster.rasterizeGlyph: fillText failed for U+${codePoint.toString(16).toUpperCase()}: ${describeError(err)}`,
+      WX_GLYPH_ERROR_CODES.DRAW_FAILED,
+      err,
+    );
+  }
 
   if (typeof ctx.getImageData !== 'function') {
     throw new WxGlyphRasterError('WxGlyphRaster.rasterizeGlyph: 2D context lacks getImageData (alpha bitmap required)', WX_GLYPH_ERROR_CODES.INVALID_PIXELS);

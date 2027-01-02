@@ -294,14 +294,28 @@ test('loadWxFontBytes write/mkdir failures and async writeFile fallback', async 
   assert.match(writeErr.message, /disk full/);
   assert.equal(throwing.calls.loadFont.length, 0);
 
-  // mkdir "already exists" (and other mkdir errors) must not block the write.
-  const mkdirExists = createFontWxMock({ mkdirThrows: Object.assign(new Error('already exists'), { errCode: 'WX_SHIM_DIR_EXISTS' }) });
-  const ok1 = await loadWxFontBytes(mkdirExists.wx, 'A', Uint8Array.from([1]));
-  assert.equal(ok1.family, 'WX-FONT-1');
+  // mkdir failures (including "already exists" or EACCES) fail closed and never attempt write/loadFont.
+  const mkdirExistsBoom = Object.assign(new Error('already exists'), { errCode: 'WX_SHIM_DIR_EXISTS' });
+  const mkdirExists = createFontWxMock({ mkdirThrows: mkdirExistsBoom });
+  await assert.rejects(
+    () => loadWxFontBytes(mkdirExists.wx, 'A', Uint8Array.from([1])),
+    (err) => err instanceof WxGlyphRasterError
+      && err.code === WX_GLYPH_ERROR_CODES.WRITE_FAILED
+      && err.cause === mkdirExistsBoom,
+  );
+  assert.equal(mkdirExists.calls.write.length, 0);
+  assert.equal(mkdirExists.calls.loadFont.length, 0);
 
-  const mkdirOther = createFontWxMock({ mkdirThrows: new Error('EACCES') });
-  const ok2 = await loadWxFontBytes(mkdirOther.wx, 'A', Uint8Array.from([1]));
-  assert.equal(ok2.family, 'WX-FONT-1');
+  const mkdirOtherBoom = new Error('EACCES');
+  const mkdirOther = createFontWxMock({ mkdirThrows: mkdirOtherBoom });
+  await assert.rejects(
+    () => loadWxFontBytes(mkdirOther.wx, 'A', Uint8Array.from([1])),
+    (err) => err instanceof WxGlyphRasterError
+      && err.code === WX_GLYPH_ERROR_CODES.WRITE_FAILED
+      && err.cause === mkdirOtherBoom,
+  );
+  assert.equal(mkdirOther.calls.write.length, 0);
+  assert.equal(mkdirOther.calls.loadFont.length, 0);
 
   // Async writeFile fallback when writeFileSync is missing.
   const asyncOk = createFontWxMock({ noWriteFileSync: true, asyncWriteFile: true });
@@ -322,35 +336,46 @@ test('loadWxFontBytes write/mkdir failures and async writeFile fallback', async 
   assert.equal(asyncFail.calls.loadFont.length, 0);
 });
 
-test('loadWxFontBytes handles wx.loadFont null fallback, throwing, and missing API', async () => {
-  // wx.loadFont returns null -> fallback to options.registeredFamily || family.
+test('loadWxFontBytes fails closed on wx.loadFont null/empty return, throwing, and missing API without family substitution', async () => {
+  // wx.loadFont returns null -> LOADFONT_FAILED, never options.registeredFamily || family.
   const nullReturn = createFontWxMock({ loadFontReturns: null });
-  const fallbackOptions = await loadWxFontBytes(nullReturn.wx, 'Requested', Uint8Array.from([1]), { registeredFamily: 'Registered From Host' });
-  assert.deepEqual(fallbackOptions, { family: 'Registered From Host' });
+  await assert.rejects(
+    () => loadWxFontBytes(nullReturn.wx, 'Requested', Uint8Array.from([1]), { registeredFamily: 'Registered From Host' }),
+    (err) => err instanceof WxGlyphRasterError && err.code === WX_GLYPH_ERROR_CODES.LOADFONT_FAILED,
+  );
+  assert.equal(resolveWxRegisteredFamily(nullReturn.wx, 'Requested'), null);
 
   const nullPlain = createFontWxMock({ loadFontReturns: null });
-  const plain = await loadWxFontBytes(nullPlain.wx, 'Requested', Uint8Array.from([1]));
-  assert.deepEqual(plain, { family: 'Requested' });
-  assert.equal(resolveWxRegisteredFamily(nullPlain.wx, 'Requested'), 'Requested');
+  await assert.rejects(
+    () => loadWxFontBytes(nullPlain.wx, 'Requested', Uint8Array.from([1])),
+    (err) => err instanceof WxGlyphRasterError && err.code === WX_GLYPH_ERROR_CODES.LOADFONT_FAILED,
+  );
+  assert.equal(resolveWxRegisteredFamily(nullPlain.wx, 'Requested'), null);
 
-  // Empty string return is treated like null.
+  // Empty string return is a load failure too.
   const emptyReturn = createFontWxMock({ loadFontReturns: '' });
-  const emptyRes = await loadWxFontBytes(emptyReturn.wx, 'Requested', Uint8Array.from([1]));
-  assert.deepEqual(emptyRes, { family: 'Requested' });
+  await assert.rejects(
+    () => loadWxFontBytes(emptyReturn.wx, 'Requested', Uint8Array.from([1])),
+    (err) => err instanceof WxGlyphRasterError && err.code === WX_GLYPH_ERROR_CODES.LOADFONT_FAILED,
+  );
 
-  // Throwing wx.loadFont is a hard failure.
-  const throwMock = createFontWxMock({ loadFontThrows: new Error('loadFont boom') });
+  // Throwing wx.loadFont is a hard failure carrying cause.
+  const loadBoom = new Error('loadFont boom');
+  const throwMock = createFontWxMock({ loadFontThrows: loadBoom });
   await assert.rejects(
     () => loadWxFontBytes(throwMock.wx, 'A', Uint8Array.from([1])),
     (err) => err instanceof WxGlyphRasterError
       && err.code === WX_GLYPH_ERROR_CODES.LOADFONT_FAILED
+      && err.cause === loadBoom
       && /loadFont boom/.test(err.message),
   );
 
-  // Missing wx.loadFont: uses options.registeredFamily when given, else fails fast.
+  // Missing wx.loadFont fails closed even when options.registeredFamily is given.
   const noLoadFont = createFontWxMock({ noLoadFont: true });
-  const withFallback = await loadWxFontBytes(noLoadFont.wx, 'A', Uint8Array.from([1]), { registeredFamily: 'HostFamily' });
-  assert.deepEqual(withFallback, { family: 'HostFamily' });
+  await assert.rejects(
+    () => loadWxFontBytes(noLoadFont.wx, 'A', Uint8Array.from([1]), { registeredFamily: 'HostFamily' }),
+    (err) => err instanceof WxGlyphRasterError && err.code === WX_GLYPH_ERROR_CODES.LOADFONT_UNAVAILABLE,
+  );
   const noLoadFont2 = createFontWxMock({ noLoadFont: true });
   await assert.rejects(
     () => loadWxFontBytes(noLoadFont2.wx, 'A', Uint8Array.from([1])),
