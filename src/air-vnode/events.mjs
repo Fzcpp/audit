@@ -14,7 +14,7 @@
  *   派发期间设置的 stop 标志在 dispatchTo 返回后保留，供外层组合派发
  *   （window 捕获 -> 目标 -> window 冒泡）读取 stopPropagation 结果；
  * - 监听器异常路由到 doc._eventErrorHandler 或模块级 setEventListenerErrorHandler，
- *   默认静默，不中断同一事件其余监听器。
+ *   有错误处理器时不中断同一事件其余监听器；未配置错误处理器时 fail-closed 原样抛出。
  */
 export const EVENT_PHASE_NONE = 0;
 export const EVENT_PHASE_CAPTURING = 1;
@@ -86,28 +86,14 @@ export class CustomEvent extends VEvent {
 export const VCustomEvent = CustomEvent;
 export const EVENT_PHASE = Object.freeze({ NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
 
-/**
- * 读取监听器选项中的单个字段；宿主对象不可读（throwing getter、
- * revoked proxy）时回退 undefined 而不外抛。add/removeEventListener
- * 的 never-throw 契约（M1008）覆盖桥接与游戏代码对 options 的任意用法，
- * 缺失/不可读字段一律按默认值处理。
- */
-function safeOptionField(options, key) {
-  try {
-    return options[key];
-  } catch {
-    return undefined;
-  }
-}
-
 export function parseListenerOptions(options) {
   if (typeof options === 'boolean') return { capture: options, once: false, passive: false, signal: null };
   if (!options || typeof options !== 'object') return { capture: false, once: false, passive: false, signal: null };
-  const signal = safeOptionField(options, 'signal');
+  const signal = options.signal;
   return {
-    capture: Boolean(safeOptionField(options, 'capture')),
-    once: Boolean(safeOptionField(options, 'once')),
-    passive: Boolean(safeOptionField(options, 'passive')),
+    capture: Boolean(options.capture),
+    once: Boolean(options.once),
+    passive: Boolean(options.passive),
     signal: signal && typeof signal === 'object' ? signal : null,
   };
 }
@@ -119,17 +105,14 @@ export function makeListenerRecord(listener, options) {
   if (typeof options === 'boolean') {
     capture = options;
   } else if (options && typeof options === 'object') {
-    const rawSignal = safeOptionField(options, 'signal');
-    capture = Boolean(safeOptionField(options, 'capture'));
-    once = Boolean(safeOptionField(options, 'once'));
-    passive = Boolean(safeOptionField(options, 'passive'));
+    const rawSignal = options.signal;
+    capture = Boolean(options.capture);
+    once = Boolean(options.once);
+    passive = Boolean(options.passive);
     signal = rawSignal && typeof rawSignal === 'object' ? rawSignal : null;
   }
   const isObj = listener !== null && typeof listener === 'object';
-  let handleEvent = null;
-  if (isObj) {
-    try { handleEvent = listener.handleEvent; } catch { handleEvent = null; }
-  }
+  const handleEvent = isObj ? listener.handleEvent : null;
   const fn = isObj ? (handleEvent != null ? listener : null) : listener;
   return {
     listener, fn, capture, once, passive, removed: false,
@@ -154,23 +137,16 @@ export function getListenerMap(target, create) {
   }
   return target._listeners;
 }
-/** 安全读取 signal.aborted；宿主 signal 不可读时回退 false。 */
-function safeSignalAborted(signal) {
-  try {
-    return signal.aborted === true;
-  } catch {
-    return false;
-  }
-}
 function detachAbortSignal(rec) {
-  if (rec.signal && rec.abortHandler) {
-    try {
+  try {
+    if (rec.signal && rec.abortHandler) {
       const remove = rec.signal.removeEventListener;
       if (typeof remove === 'function') remove.call(rec.signal, 'abort', rec.abortHandler);
-    } catch { /* 宿主 signal 异常忽略 */ }
+    }
+  } finally {
+    rec.signal = null;
+    rec.abortHandler = null;
   }
-  rec.signal = null;
-  rec.abortHandler = null;
 }
 function compactListenerList(list) {
   if (list._dispatchDepth > 0) {
@@ -203,12 +179,12 @@ export function addListener(target, type, listener, options) {
   const validFn = typeof rec.fn === 'function';
   let validObj = false;
   if (rec.listener !== null && typeof rec.listener === 'object') {
-    try { validObj = typeof rec.listener.handleEvent === 'function'; } catch { validObj = false; }
+    validObj = typeof rec.listener.handleEvent === 'function';
   }
   if (!validFn && !validObj) {
     throw new TypeError('listener must be a function or an object with handleEvent');
   }
-  if (rec.signal && safeSignalAborted(rec.signal)) return;
+  if (rec.signal && rec.signal.aborted === true) return;
   const key = String(type);
   const map = getListenerMap(target, true);
   let list = map.get(key);
@@ -220,10 +196,9 @@ export function addListener(target, type, listener, options) {
   }
   if (dup) return;
   list.push(rec);
-  if (rec.signal && !safeSignalAborted(rec.signal)) {
+  if (rec.signal && rec.signal.aborted !== true) {
     const signal = rec.signal;
-    let addFn = null;
-    try { addFn = signal.addEventListener; } catch { addFn = null; }
+    const addFn = signal.addEventListener;
     if (typeof addFn === 'function') {
       const onAbort = () => {
         rec.removed = true;
@@ -231,11 +206,21 @@ export function addListener(target, type, listener, options) {
         markRemovedInMap(target, key, rec);
       };
       rec.abortHandler = onAbort;
-      try { addFn.call(signal, 'abort', onAbort, { once: true }); } catch { /* ignore */ }
+      try {
+        addFn.call(signal, 'abort', onAbort, { once: true });
+      } catch (err) {
+        rec.removed = true;
+        rec.signal = null;
+        rec.abortHandler = null;
+        compactListenerList(list);
+        const wrapped = new Error('signal addEventListener subscription failed', { cause: err });
+        wrapped.code = 'VNODE_ABORT_SIGNAL_SUBSCRIBE_FAILED';
+        throw wrapped;
+      }
       // A signal that aborted between the pre-check and addEventListener
       // subscription (or one whose addEventListener never fires) must not
       // keep the listener alive.
-      if (safeSignalAborted(signal)) {
+      if (signal.aborted === true) {
         rec.removed = true;
         detachAbortSignal(rec);
         markRemovedInMap(target, key, rec);
@@ -244,26 +229,25 @@ export function addListener(target, type, listener, options) {
   }
 }
 export function removeListener(target, type, listener, options) {
-  // removeEventListener never throws on hostile type/listener/options:
-  // an unusable target or unparsable capture flag simply matches nothing
-  // (in practice defaults to the bubble channel via parseListenerOptions).
+  // Missing/null target or null listener is a no-op; throwing type/options
+  // conversions propagate to the caller (no silent fallback).
   if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
   if (listener == null) return;
-  let map = null;
-  try { map = getListenerMap(target, false); } catch { return; }
+  const map = getListenerMap(target, false);
   if (!map) return;
-  let key;
-  try { key = String(type); } catch { return; }
+  const key = String(type);
   const list = map.get(key);
   if (!list) return;
   const { capture } = parseListenerOptions(options);
+  const matched = [];
   for (const r of list) {
     if (!r.removed && r.capture === capture && r.listener === listener) {
       r.removed = true;
-      detachAbortSignal(r);
+      matched.push(r);
     }
   }
   compactListenerList(list);
+  for (const r of matched) detachAbortSignal(r);
 }
 /**
  * 元素/文档事件处理器 IDL 属性（onclick/onload/onerror/oninput/...）的类型表。
@@ -414,9 +398,8 @@ function runListeners(target, event, phase, onError) {
       try {
         callListener(rec, event, target);
       } catch (err) {
-        if (typeof onError === 'function') {
-          try { onError(err, event, target); } catch { /* 错误钩子自身异常忽略 */ }
-        }
+        if (typeof onError !== 'function') throw err;
+        onError(err, event, target);
       } finally {
         event._inPassive = false;
       }
@@ -424,16 +407,16 @@ function runListeners(target, event, phase, onError) {
     }
   } finally {
     list._dispatchDepth = prevDepth;
+    // 清理 once / 已移除：只有本阶段真的移除了记录（once 或派发期间
+    // removeListener/abort 标记了 _dispatchDirty）才原地压缩当前 map 列表；
+    // 纯派发热路径（无 once / 无移除）零扫描、零 map 重查。
+    if (removedAny || list._dispatchDirty) {
+      const currentMap = getListenerMap(target, false);
+      const currentList = currentMap ? currentMap.get(event.type) : null;
+      if (currentList) compactListenerList(currentList);
+    }
+    if (prevDepth === 0) list._dispatchDirty = false;
   }
-  // 清理 once / 已移除：只有本阶段真的移除了记录（once 或派发期间
-  // removeListener/abort 标记了 _dispatchDirty）才原地压缩当前 map 列表；
-  // 纯派发热路径（无 once / 无移除）零扫描、零 map 重查。
-  if (removedAny || list._dispatchDirty) {
-    const currentMap = getListenerMap(target, false);
-    const currentList = currentMap ? currentMap.get(event.type) : null;
-    if (currentList) compactListenerList(currentList);
-  }
-  if (prevDepth === 0) list._dispatchDirty = false;
 }
 /** 以包装事件投递给宿主 defaultView：保持原事件 target 不被改写。 */
 function makeViewEvent(event, view) {
@@ -460,19 +443,19 @@ export function dispatchTo(target, event) {
   event._stopImmediate = false;
   event._inDispatch = true;
   event.target = target;
-  const doc = target.ownerDocument || null;
-  const dv = doc ? doc.defaultView : null;
-  const dvIsNode = !!(dv && dv !== target && typeof dv.nodeType === 'number' && typeof dv.addEventListener === 'function');
-  const dvHost = (!dvIsNode && dv && dv !== target && typeof dv.dispatchEvent === 'function') ? dv : null;
-  const onError = (doc && typeof doc._eventErrorHandler === 'function')
-    ? doc._eventErrorHandler
-    : defaultListenerErrorHandler;
-  const path = [];
-  let cur = target;
-  while (cur) { path.push(cur); cur = cur.parentNode || null; }
-  // path[0]=target, path[last]=root
-  event._dispatchPath = path;
   try {
+    const doc = target.ownerDocument || null;
+    const dv = doc ? doc.defaultView : null;
+    const dvIsNode = !!(dv && dv !== target && typeof dv.nodeType === 'number' && typeof dv.addEventListener === 'function');
+    const dvHost = (!dvIsNode && dv && dv !== target && typeof dv.dispatchEvent === 'function') ? dv : null;
+    const onError = (doc && typeof doc._eventErrorHandler === 'function')
+      ? doc._eventErrorHandler
+      : defaultListenerErrorHandler;
+    const path = [];
+    let cur = target;
+    while (cur) { path.push(cur); cur = cur.parentNode || null; }
+    // path[0]=target, path[last]=root
+    event._dispatchPath = path;
     // 捕获：宿主视图(VNode 形态) -> root -> target 的父
     if (dvIsNode && !event._stop) runListeners(dv, event, EVENT_PHASE_CAPTURING, onError);
     for (let i = path.length - 1; i >= 1; i--) {
@@ -489,7 +472,7 @@ export function dispatchTo(target, event) {
       }
       if (dvIsNode && !event._stop) runListeners(dv, event, EVENT_PHASE_BUBBLING, onError);
       if (dvHost && !event._stop) {
-        try { dvHost.dispatchEvent(makeViewEvent(event, dvHost)); } catch { /* 宿主视图异常忽略 */ }
+        dvHost.dispatchEvent(makeViewEvent(event, dvHost));
       }
     }
   } finally {

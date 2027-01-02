@@ -1,7 +1,7 @@
 /**
  * M1008: dispatch propagation order, stopPropagation vs
  * stopImmediatePropagation, preventDefault, CustomEvent/Event fields,
- * listener exception isolation.
+ * listener exception routing and fail-closed propagation without an error handler.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -185,18 +185,19 @@ test('M1008 listener exceptions do not break remaining listeners; doc handler re
   assert.deepEqual(errors, [['bad-1', 'boom', true, true]]);
 });
 
-test('M1008 listener exceptions without any handler are swallowed and dispatch completes', () => {
+test('M1008 listener exceptions without any handler fail closed and propagate to dispatcher caller', () => {
   const d = createVirtualDocument();
   const el = d.createElement('div');
   d.body.appendChild(el);
   const seen = [];
-  el.addEventListener('boom', () => { throw new Error('silent'); });
+  const boom = new Error('silent');
+  el.addEventListener('boom', () => { throw boom; });
   el.addEventListener('boom', () => seen.push('after'));
-  assert.doesNotThrow(() => el.dispatchEvent(new VEvent('boom')));
-  assert.deepEqual(seen, ['after']);
+  assert.throws(() => el.dispatchEvent(new VEvent('boom')), (err) => err === boom);
+  assert.deepEqual(seen, []);
 });
 
-test('M1008 module-level error handler is fallback and doc handler wins; throwing handler is swallowed', () => {
+test('M1008 module-level error handler is fallback and doc handler wins; throwing handler propagates', () => {
   const modSeen = [];
   setEventListenerErrorHandler((err) => modSeen.push(err.message));
   try {
@@ -208,27 +209,29 @@ test('M1008 module-level error handler is fallback and doc handler wins; throwin
     assert.deepEqual(modSeen, ['mod-only']);
 
     const docSeen = [];
-    d1.setEventListenerErrorHandler(() => { docSeen.push('doc'); throw new Error('handler-boom'); });
+    const handlerBoom = new Error('handler-boom');
+    d1.setEventListenerErrorHandler(() => { docSeen.push('doc'); throw handlerBoom; });
     const seen2 = [];
     el1.addEventListener('y', () => { throw new Error('doc-err'); });
     el1.addEventListener('y', () => seen2.push('ran'));
-    assert.doesNotThrow(() => el1.dispatchEvent(new VEvent('y')));
+    assert.throws(() => el1.dispatchEvent(new VEvent('y')), (err) => err === handlerBoom);
     assert.deepEqual(docSeen, ['doc']);
     assert.deepEqual(modSeen, ['mod-only'], 'doc handler shadows module handler');
-    assert.deepEqual(seen2, ['ran'], 'throwing error handler does not break remaining listeners');
+    assert.deepEqual(seen2, [], 'throwing error handler propagates fail-closed');
   } finally {
     setEventListenerErrorHandler(null);
   }
 });
 
-test('M1008 throwing listener in capture phase does not abort target/bubble delivery', () => {
+test('M1008 throwing listener in capture phase aborts delivery when no error handler is configured', () => {
   const { root, leaf } = tree3();
   const seen = [];
-  root.addEventListener('go', () => { seen.push('cap'); throw new Error('cap-boom'); }, true);
+  const capBoom = new Error('cap-boom');
+  root.addEventListener('go', () => { seen.push('cap'); throw capBoom; }, true);
   leaf.addEventListener('go', () => seen.push('leaf'));
   root.addEventListener('go', () => seen.push('bub'));
-  leaf.dispatchEvent(new VEvent('go', { bubbles: true }));
-  assert.deepEqual(seen, ['cap', 'leaf', 'bub']);
+  assert.throws(() => leaf.dispatchEvent(new VEvent('go', { bubbles: true })), (err) => err === capBoom);
+  assert.deepEqual(seen, ['cap']);
 });
 
 test('M1008 object listener handleEvent receives event with this === listener object', () => {
