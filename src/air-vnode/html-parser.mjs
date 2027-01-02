@@ -169,7 +169,18 @@ function dropLeadingLf(parent, data) {
   return data;
 }
 
-function parseStartTag(s, start, parentSvg) {
+const ATTR_DECODE_OPTS = Object.freeze({ inAttribute: true });
+const P_CLOSE_BARRIERS = IMPLIED_CLOSE_BARRIERS.get('p');
+
+function decodeAttrValue(value) {
+  return value.indexOf('&') < 0 ? value : decodeEntities(value, ATTR_DECODE_OPTS);
+}
+
+function decodeText(value) {
+  return value.indexOf('&') < 0 ? value : decodeEntities(value);
+}
+
+function parseStartTag(s, start, parentSvg, out) {
   // s[start] === '<' 且 s[start+1] 为字母
   const n = s.length;
   let i = start + 1;
@@ -177,35 +188,50 @@ function parseStartTag(s, start, parentSvg) {
   while (i < n && isTagNameCode(s.charCodeAt(i))) i++;
   const tagLower = s.slice(nameStart, i).toLowerCase();
   const inSvg = Boolean(parentSvg || tagLower === 'svg');
-  const tag = inSvg ? canonicalSvgTagName(tagLower) : tagLower;
-  const attrs = [];
+  out.tagLower = tagLower;
+  out.inSvg = inSvg;
+  out.tag = inSvg ? canonicalSvgTagName(tagLower) : tagLower;
+  const attrs = out.attrs;
+  attrs.length = 0;
   let selfClosing = false;
   while (i < n) {
     while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
     if (i >= n) break;
-    if (s[i] === '>') { i++; break; }
-    if (s[i] === '/' && s[i + 1] === '>') { selfClosing = true; i += 2; break; }
-    if (s[i] === '/') { i++; continue; }
+    const ch = s.charCodeAt(i);
+    if (ch === 62) { i++; break; }
+    if (ch === 47) {
+      if (s.charCodeAt(i + 1) === 62) { selfClosing = true; i += 2; break; }
+      i++;
+      continue;
+    }
     const aStart = i;
     while (i < n) {
       const c = s.charCodeAt(i);
       if (isWhitespaceCode(c) || c === 61 || c === 62 || c === 47) break;
       i++;
     }
-    const rawAttrName = s.slice(aStart, i);
-    const attrName = rawAttrName ? canonicalAttrName(rawAttrName, inSvg) : '';
+    let attrName = '';
+    if (i > aStart) {
+      const rawAttrName = s.slice(aStart, i);
+      attrName = inSvg ? canonicalAttrName(rawAttrName, true) : rawAttrName.toLowerCase();
+    }
     while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
     let value = '';
-    if (s[i] === '=') {
+    if (s.charCodeAt(i) === 61) {
       i++;
       while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
-      const q = s[i];
-      if (q === '"' || q === "'") {
+      const qCode = s.charCodeAt(i);
+      if (qCode === 34 || qCode === 39) {
         i++;
         const vStart = i;
-        while (i < n && s[i] !== q) i++;
-        value = s.slice(vStart, i);
-        if (s[i] === q) i++;
+        const closeQuote = s.indexOf(qCode === 34 ? '"' : "'", vStart);
+        if (closeQuote < 0) {
+          value = s.slice(vStart);
+          i = n;
+        } else {
+          value = s.slice(vStart, closeQuote);
+          i = closeQuote + 1;
+        }
       } else {
         const vStart = i;
         while (i < n) {
@@ -214,8 +240,8 @@ function parseStartTag(s, start, parentSvg) {
           i++;
         }
         value = s.slice(vStart, i);
-        // 无引号值紧跟的 `/>` 视为自闭合标记而非值的一部分（容错处理）。
-        if (value.endsWith('/') && s[i] === '>') {
+        // 无引号值紧跟的 /> 视为自闭合标记而非值的一部分（容错处理）。
+        if (s.charCodeAt(i) === 62 && value.charCodeAt(value.length - 1) === 47) {
           value = value.slice(0, -1);
           selfClosing = true;
         }
@@ -224,13 +250,17 @@ function parseStartTag(s, start, parentSvg) {
     // 重复属性首者胜（HTML 规范：后续同名属性丢弃），避免 id/class 等后写覆盖先行值。
     if (attrName) {
       let dup = false;
-      for (let k = 0; k < attrs.length; k++) {
-        if (attrs[k][0] === attrName) { dup = true; break; }
+      for (let k = 0; k < attrs.length; k += 2) {
+        if (attrs[k] === attrName) { dup = true; break; }
       }
-      if (!dup) attrs.push([attrName, decodeEntities(value, { inAttribute: true })]);
+      if (!dup) {
+        attrs.push(attrName, decodeAttrValue(value));
+      }
     }
   }
-  return { tag, tagLower, attrs, selfClosing, end: i, inSvg };
+  out.selfClosing = selfClosing;
+  out.end = i;
+  return out;
 }
 
 /**
@@ -281,7 +311,8 @@ export function parseHtmlFragment(html, options = {}) {
   const fragment = new VFragment();
   if (ownerDocument) fragment.ownerDocument = ownerDocument;
   const stack = [fragment];
-  const top = () => stack[stack.length - 1];
+  const stackTags = [];
+  const parsedTag = { tag: '', tagLower: '', attrs: [], selfClosing: false, end: 0, inSvg: false };
   // Close the nearest open element whose tag is in `tags` (and everything
   // above it). The scan stops at the rule's scope barriers so e.g. an `<li>`
   // start inside a nested list never closes the outer `<li>`. Repeats so a
@@ -290,20 +321,22 @@ export function parseHtmlFragment(html, options = {}) {
   const closeImplied = (tags, barriers, repeat) => {
     for (;;) {
       let hit = -1;
-      for (let k = stack.length - 1; k >= 1; k--) {
-        const t = stack[k]._tagLower;
+      for (let k = stackTags.length - 1; k >= 0; k--) {
+        const t = stackTags[k];
         if (t === 'template') break;
         if (tags.has(t)) { hit = k; break; }
         if (barriers && barriers.has(t)) break;
       }
       if (hit < 0) return;
-      stack.length = hit;
+      stack.length = hit + 1;
+      stackTags.length = hit;
       if (!repeat) return;
     }
   };
   const currentSvg = () => {
-    const t = top();
-    if (t && t.nodeType === 1) return t._svgNamespace === true && t._tagLower !== 'foreignobject';
+    const len = stack.length;
+    const t = stack[len - 1];
+    if (len > 1 && t && t.nodeType === 1) return t._svgNamespace === true && t._tagLower !== 'foreignobject';
     return baseInSvg;
   };
   // True only immediately after a just-opened pre/listing (pending LF drop);
@@ -312,160 +345,148 @@ export function parseHtmlFragment(html, options = {}) {
   let i = 0;
   const n = s.length;
   while (i < n) {
-    if (s.startsWith('<!--', i)) {
-      pendingLfDrop = false;
-      // Abrupt empty comments: <!--> and <!---> (spec comment-start states).
-      if (s.startsWith('<!-->', i)) {
-        append(top(), makeComment(ownerDocument, ''));
-        i += 5;
-        continue;
+    if (s.charCodeAt(i) !== 60) {
+      let j = s.indexOf('<', i);
+      if (j < 0) j = n;
+      let rawText = s.slice(i, j);
+      const parent = stack[stack.length - 1];
+      if (pendingLfDrop) {
+        rawText = dropLeadingLf(parent, rawText);
+        pendingLfDrop = false;
       }
-      if (s.startsWith('<!--->', i)) {
-        append(top(), makeComment(ownerDocument, ''));
-        i += 6;
-        continue;
-      }
-      // Comment data ends at the first `-->` or `--!>` (incorrectly closed).
-      const endNormal = s.indexOf('-->', i + 4);
-      const endBang = s.indexOf('--!>', i + 4);
-      let end = -1;
-      let closeLen = 3;
-      if (endNormal >= 0 && (endBang < 0 || endNormal <= endBang)) {
-        end = endNormal;
-        closeLen = 3;
-      } else if (endBang >= 0) {
-        end = endBang;
-        closeLen = 4;
-      }
-      const data = end < 0 ? s.slice(i + 4) : s.slice(i + 4, end);
-      append(top(), makeComment(ownerDocument, data));
-      i = end < 0 ? n : end + closeLen;
+      if (rawText) append(parent, makeText(ownerDocument, decodeText(rawText)));
+      i = j;
       continue;
     }
-    if (s.startsWith('<![CDATA[', i)) {
-      pendingLfDrop = false;
-      const end = s.indexOf(']]>', i + 9);
-      const data = end < 0 ? s.slice(i + 9) : s.slice(i + 9, end);
-      append(top(), makeCData(ownerDocument, data));
-      i = end < 0 ? n : end + 3;
-      continue;
-    }
-    if (s.startsWith('<!', i) || s.startsWith('<?', i)) {
+    if (s.charCodeAt(i + 1) === 33) {
+      if (s.startsWith('<!--', i)) {
+        pendingLfDrop = false;
+        if (s.startsWith('<!-->', i)) {
+          append(stack[stack.length - 1], makeComment(ownerDocument, ''));
+          i += 5;
+          continue;
+        }
+        if (s.startsWith('<!--->', i)) {
+          append(stack[stack.length - 1], makeComment(ownerDocument, ''));
+          i += 6;
+          continue;
+        }
+        const endNormal = s.indexOf('-->', i + 4);
+        const endBang = s.indexOf('--!>', i + 4);
+        let end = -1;
+        let closeLen = 3;
+        if (endNormal >= 0 && (endBang < 0 || endNormal <= endBang)) {
+          end = endNormal;
+          closeLen = 3;
+        } else if (endBang >= 0) {
+          end = endBang;
+          closeLen = 4;
+        }
+        const data = end < 0 ? s.slice(i + 4) : s.slice(i + 4, end);
+        append(stack[stack.length - 1], makeComment(ownerDocument, data));
+        i = end < 0 ? n : end + closeLen;
+        continue;
+      }
+      if (s.startsWith('<![CDATA[', i)) {
+        pendingLfDrop = false;
+        const end = s.indexOf(']]>', i + 9);
+        const data = end < 0 ? s.slice(i + 9) : s.slice(i + 9, end);
+        append(stack[stack.length - 1], makeCData(ownerDocument, data));
+        i = end < 0 ? n : end + 3;
+        continue;
+      }
       pendingLfDrop = false;
       const gt = s.indexOf('>', i);
       i = gt < 0 ? n : gt + 1;
       continue;
     }
-    if (s.startsWith('</', i)) {
+    if (s.charCodeAt(i + 1) === 63) {
+      pendingLfDrop = false;
+      const gt = s.indexOf('>', i);
+      i = gt < 0 ? n : gt + 1;
+      continue;
+    }
+    if (s.charCodeAt(i + 1) === 47) {
       pendingLfDrop = false;
       let j = i + 2;
       while (j < n && isWhitespaceCode(s.charCodeAt(j))) j++;
       const nameStart = j;
       while (j < n && isTagNameCode(s.charCodeAt(j))) j++;
-      const name = s.slice(nameStart, j).toLowerCase();
+      const name = j > nameStart ? s.slice(nameStart, j).toLowerCase() : '';
       const gt = s.indexOf('>', j);
       i = gt < 0 ? n : gt + 1;
       if (!name) continue;
-      // </br> is treated as a <br> start tag (spec); other void end tags drop.
       if (name === 'br' && !currentSvg()) {
-        append(top(), makeElement(ownerDocument, 'br', false));
+        append(stack[stack.length - 1], makeElement(ownerDocument, 'br', false));
         continue;
       }
-      // HTML5 "in body" </p>: "If the stack of open elements does not have
-      // a p element in button scope, then insert an HTML element for a
-      // 'p' start tag token with no attributes. Close a p element."
-      // Button scope (WHATWG 13.2.4.2): walking down from the current
-      // node, the target node itself matches first; a scoping element
-      // (applet/caption/html/marquee/object/table/td/template/th/button)
-      // reached BEFORE any p fails the search. So inside `<button>` (or
-      // `<p><button>`) no p is in button scope: a phantom empty <p></p>
-      // is inserted at the current position and immediately closed,
-      // leaving the outer p/button open. Chrome div.innerHTML/DOMParser
-      // and parse5's hasInButtonScope/pEndTagInBody agree on this.
       if (name === 'p' && !currentSvg()) {
-        let hitBarrier = false;
         let inButtonScope = false;
-        for (let k = stack.length - 1; k >= 1; k--) {
-          const t = stack[k]._tagLower;
+        for (let k = stackTags.length - 1; k >= 0; k--) {
+          const t = stackTags[k];
           if (t === 'p') { inButtonScope = true; break; }
-          if (IMPLIED_CLOSE_BARRIERS.get('p').has(t)) { hitBarrier = true; break; }
+          if (P_CLOSE_BARRIERS.has(t)) break;
         }
         if (!inButtonScope) {
-          // No p in button scope — whether the walk hit a scoping barrier
-          // (hitBarrier) or reached the stack bottom: insert the phantom
-          // empty <p></p> here; the "close a p element" step pops it, so
-          // it never stays on the stack. (Three-outcome spell-out: found
-          // p → fall through to the generic close; barrier → still
-          // insert here per spec, NOT ignore the end tag.)
-          void hitBarrier;
-          append(top(), makeElement(ownerDocument, 'p', false));
+          append(stack[stack.length - 1], makeElement(ownerDocument, 'p', false));
           continue;
         }
-        // p in button scope: fall through to the generic close below,
-        // which pops the nearest <p> and everything above it.
       }
-      // 回退到最近的同名打开元素并连同其上层一并关闭；找不到则忽略。
-      for (let k = stack.length - 1; k >= 1; k--) {
-        if (stack[k]._tagLower === name) { stack.length = k; break; }
+      for (let k = stackTags.length - 1; k >= 0; k--) {
+        if (stackTags[k] === name) {
+          stack.length = k + 1;
+          stackTags.length = k;
+          break;
+        }
       }
       continue;
     }
-    if (s[i] === '<' && isAsciiLetterCode(s.charCodeAt(i + 1))) {
-      const parsed = parseStartTag(s, i, currentSvg());
-      // Implied end tags (HTML context only; SVG subtrees keep nesting).
+    if (isAsciiLetterCode(s.charCodeAt(i + 1))) {
+      const parsed = parseStartTag(s, i, currentSvg(), parsedTag);
       if (!parsed.inSvg) {
         const rivals = IMPLIED_CLOSE_ON.get(parsed.tagLower);
         if (rivals) closeImplied(rivals, IMPLIED_CLOSE_BARRIERS.get(parsed.tagLower), true);
-        if (P_CLOSING_START_TAGS.has(parsed.tagLower)) closeImplied(P_TAG_SET, IMPLIED_CLOSE_BARRIERS.get('p'), false);
+        if (P_CLOSING_START_TAGS.has(parsed.tagLower)) closeImplied(P_TAG_SET, P_CLOSE_BARRIERS, false);
       }
       const el = makeElement(ownerDocument, parsed.tag, parsed.inSvg);
-      for (const [name, value] of parsed.attrs) {
-        el.setAttribute(name, value);
+      const parsedAttrs = parsed.attrs;
+      for (let a = 0; a < parsedAttrs.length; a += 2) {
+        el.setAttribute(parsedAttrs[a], parsedAttrs[a + 1]);
       }
-      append(top(), el);
+      append(stack[stack.length - 1], el);
       i = parsed.end;
       if (PARSER_VOID_TAGS.has(parsed.tagLower) && !parsed.inSvg) {
         pendingLfDrop = false;
         continue;
       }
-      // Self-closing: SVG foreign content honors /> (element closes
-      // immediately). HTML-namespace non-void tags also honor it (locked
-      // tolerant contract: style-and-html + M583 G2-deferred tests expect
-      // `<custom/>tail` closed with tail as sibling; HTML5 spec would
-      // ignore the slash and keep the element open — Tower clarification
-      // requested for M1027, see the html-parser-void-foreign test header).
-      // Void names inside SVG are ordinary foreign elements (e.g. <svg><br/>).
       if (parsed.selfClosing) {
         pendingLfDrop = false;
         continue;
       }
-      // rawtext/RCDATA 只属于 HTML 上下文；SVG 子树内的 <title>/<script> 是普通容器元素。
       if (!parsed.inSvg && (PARSER_RAWTEXT_TAGS.has(parsed.tagLower) || PARSER_RCDATA_TAGS.has(parsed.tagLower))) {
         const isRcdata = PARSER_RCDATA_TAGS.has(parsed.tagLower);
         const close = findRawtextClose(s, i, parsed.tagLower);
         let raw = s.slice(i, close.contentEnd);
         if (isRcdata) raw = dropLeadingLf(el, raw);
-        if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeEntities(raw) : raw));
+        if (raw) append(el, makeText(ownerDocument, isRcdata ? decodeText(raw) : raw));
         i = close.after;
         pendingLfDrop = false;
         continue;
       }
       stack.push(el);
-      // pre/listing ignore the FIRST LF of their first text chunk (the
-      // "next token is LF" rule); a following start tag cancels it.
+      stackTags.push(parsed.tagLower);
       pendingLfDrop = !parsed.inSvg && LEADING_LF_DROP_TAGS.has(parsed.tagLower);
       continue;
     }
-    // 纯文本：读到下一个 '<' 或 EOF（孤立 '<' 也按文本字符并入）。
-    let j = i;
-    if (s[j] === '<') j++;
-    while (j < n && s[j] !== '<') j++;
+    let j = s.indexOf('<', i + 1);
+    if (j < 0) j = n;
     let rawText = s.slice(i, j);
+    const parent = stack[stack.length - 1];
     if (pendingLfDrop) {
-      rawText = dropLeadingLf(top(), rawText);
+      rawText = dropLeadingLf(parent, rawText);
       pendingLfDrop = false;
     }
-    if (rawText) append(top(), makeText(ownerDocument, decodeEntities(rawText)));
+    if (rawText) append(parent, makeText(ownerDocument, decodeText(rawText)));
     i = j;
   }
   return fragment;
